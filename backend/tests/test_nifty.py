@@ -37,3 +37,21 @@ def test_snapshot_mapping_and_failed_sync_keeps_previous(tmp_path, monkeypatch):
     assert client.post('/api/v1/universe/nifty50/sync', headers={'origin': 'http://localhost:5173'}).status_code == 502
     assert len(client.get('/api/v1/universe/nifty50').json()['members']) == 2
     engine.dispose()
+
+
+def test_indices_are_isolated_and_unknown_index_rejected(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{(tmp_path / 'indices.db').as_posix()}")
+    main.metadata.create_all(engine)
+    monkeypatch.setattr(main, 'engine', engine)
+    def fetch(code):
+        return ([{'symbol': code.upper(), 'isin': 'INE000000001', 'name': code, 'industry': 'Industry', 'series': 'EQ'}], 'a' * 64)
+    monkeypatch.setattr(nifty, 'fetch_constituents', fetch)
+    client = TestClient(main.app)
+    headers = {'origin': 'http://localhost:5173'}
+    assert client.post('/api/v1/universe/indices/nifty50/sync', headers=headers).status_code == 200
+    assert client.post('/api/v1/universe/indices/nifty100/sync', headers=headers).status_code == 200
+    assert client.get('/api/v1/universe/indices/nifty50').json()['members'][0]['symbol'] == 'NIFTY50'
+    assert client.get('/api/v1/universe/indices/nifty100').json()['members'][0]['symbol'] == 'NIFTY100'
+    assert client.get('/api/v1/universe/indices').json()['indices'][0]['count'] == 1
+    assert client.post('/api/v1/universe/indices/unknown/sync', headers=headers).status_code == 404
+    engine.dispose()

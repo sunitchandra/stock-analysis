@@ -2,35 +2,66 @@ import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 
+function formatRupees(value: number | string | null, maximumFractionDigits = 2): string {
+  if (value == null || value === '') return '—';
+  const amount = Number(value);
+  return Number.isFinite(amount) ? new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 2, maximumFractionDigits }).format(amount) : '—';
+}
+
 type PortfolioRow = { tradingsymbol: string; exchange: string; quantity: number | null; average_price: number | null; last_price: number | null; pnl: number | null; t1_quantity: number | null };
 type InstrumentRow = { symbol: string; name: string; exchange: string; instrument_token: number; tick_size: string; lot_size: number };
 type NiftyMember = { symbol: string; name: string; industry: string; isin: string; series: string; instrument_token: number | null };
-function NiftyUniverse() {
+function useQuotes(keys: string[]) {
+  const signature = JSON.stringify(keys);
+  const [result, setResult] = useState<{ prices: Record<string, number | null>; retrieved_at: string } | null>(null);
+  const [message, setMessage] = useState('');
+  useEffect(() => {
+    const controller = new AbortController();
+    setResult(null);
+    const instruments = JSON.parse(signature) as string[];
+    if (!instruments.length) { setMessage(''); return () => controller.abort(); }
+    setMessage('Loading price snapshot…');
+    async function loadBatches() {
+      const prices: Record<string, number | null> = {}; let retrieved_at = '';
+      for (let i = 0; i < instruments.length; i += 100) {
+        const response = await fetch('/api/v1/integrations/kite/quotes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ instruments: instruments.slice(i, i + 100) }), signal: controller.signal });
+        if (!response.ok) throw new Error(response.status === 401 ? 'Connect Kite to see prices.' : 'Prices are unavailable. Try again later.');
+        const data = await response.json(); Object.assign(prices, data.prices); retrieved_at = data.retrieved_at;
+      }
+      return { prices, retrieved_at };
+    }
+    loadBatches().then(data => { setResult(data); setMessage(''); }).catch(error => { if (error.name !== 'AbortError') setMessage(error.message); });
+    return () => controller.abort();
+  }, [signature]);
+  return { result, message };
+}
+function NiftyUniverse({ indexCode, indexName }: { indexCode: string; indexName: string }) {
   const [data, setData] = useState<{ snapshot: { retrieved_at: string; source_url: string } | null; members: NiftyMember[] } | null>(null);
   const [message, setMessage] = useState('Loading…');
-  const [sort, setSort] = useState<keyof NiftyMember>('symbol');
+  const [sort, setSort] = useState<keyof NiftyMember | 'price'>('symbol');
   const [asc, setAsc] = useState(true);
   const [busy, setBusy] = useState(false);
   async function load() {
-    try { const response = await fetch('/api/v1/universe/nifty50'); if (!response.ok) throw new Error(); setData(await response.json()); setMessage(''); }
+    try { const response = await fetch(`/api/v1/universe/indices/${indexCode}`); if (!response.ok) throw new Error(); setData(await response.json()); setMessage(''); }
     catch { setMessage('Could not load the universe. Check the database and migrations.'); }
   }
   useEffect(() => { void load(); }, []);
   async function sync() {
     setBusy(true); setMessage('Retrieving the NSE constituent list…');
-    try { const response = await fetch('/api/v1/universe/nifty50/sync', { method: 'POST' }); if (!response.ok) throw new Error(); await load(); }
+    try { const response = await fetch(`/api/v1/universe/indices/${indexCode}/sync`, { method: 'POST' }); if (!response.ok) throw new Error(); await load(); }
     catch { setMessage('Sync failed. The NSE source or database may be unavailable; the previous snapshot is retained.'); }
     finally { setBusy(false); }
   }
-  const columns: [keyof NiftyMember, string][] = [['symbol', 'Symbol'], ['name', 'Company'], ['industry', 'Industry'], ['isin', 'ISIN'], ['series', 'Series'], ['instrument_token', 'Kite token (symbol match)']];
-  const rows = [...(data?.members ?? [])].sort((a, b) => { const x = a[sort], y = b[sort]; if (x == null) return y == null ? 0 : 1; if (y == null) return -1; return (typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y))) * (asc ? 1 : -1); });
-  return <section className="card"><h2>NIFTY 50 universe</h2><p>Current list as retrieved from NSE; historical membership is not available. Kite matches use NSE symbol only and require further identity verification.</p><button onClick={sync} disabled={busy}>Sync NIFTY 50</button> {message && <p role="status">{message}</p>}{data && !data.snapshot && <p>No snapshot yet.</p>}{data?.snapshot && <><p>{rows.length} constituents; retrieved {new Date(data.snapshot.retrieved_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST. <a href={data.snapshot.source_url} target="_blank" rel="noreferrer">NSE source</a></p><div className="table-wrap"><table><thead><tr>{columns.map(([key, label]) => <th key={key} aria-sort={sort === key ? (asc ? 'ascending' : 'descending') : 'none'}><button className="sort-button" onClick={() => { if (key === sort) setAsc(!asc); else { setSort(key); setAsc(true); } }}>{label} {sort === key ? (asc ? '↑' : '↓') : '↕'}</button></th>)}</tr></thead><tbody>{rows.map(row => <tr key={row.isin}>{columns.map(([key]) => <td key={key}>{row[key] ?? 'Unmatched'}</td>)}</tr>)}</tbody></table></div></>}</section>;
+  const quotes = useQuotes((data?.members ?? []).filter(row => row.instrument_token != null).map(row => `NSE:${row.symbol}`));
+  const columns: [keyof NiftyMember | 'price', string][] = [['symbol', 'Symbol'], ['name', 'Company'], ['price', 'Last price'], ['industry', 'Industry'], ['isin', 'ISIN'], ['series', 'Series'], ['instrument_token', 'Kite token (symbol match)']];
+  const rows = (data?.members ?? []).map(row => ({ ...row, price: quotes.result?.prices[`NSE:${row.symbol}`] ?? null })).sort((a, b) => { const x = a[sort], y = b[sort]; if (x == null) return y == null ? 0 : 1; if (y == null) return -1; return (typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y))) * (asc ? 1 : -1); });
+  return <section className="card"><h2>{indexName} universe</h2><p>Current list as retrieved from NSE; historical membership is not available. Kite matches use NSE symbol only and require further identity verification.</p><button onClick={sync} disabled={busy}>Sync {indexName}</button> {message && <p role="status">{message}</p>}{data && !data.snapshot && <p>No snapshot yet.</p>}{data?.snapshot && <><p>{rows.length} constituents; retrieved {new Date(data.snapshot.retrieved_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST. <a href={data.snapshot.source_url} target="_blank" rel="noreferrer">NSE source</a></p><p role="status">{quotes.message || (quotes.result ? `Price snapshots completed ${formatTime(quotes.result.retrieved_at)}; retrieval may span multiple batches. Last-trade times are not provided and prices may be stale.` : "")}</p><div className="table-wrap"><table><thead><tr>{columns.map(([key, label]) => <th key={key} aria-sort={sort === key ? (asc ? 'ascending' : 'descending') : 'none'}><button className="sort-button" onClick={() => { if (key === sort) setAsc(!asc); else { setSort(key); setAsc(true); } }}>{label} {sort === key ? (asc ? '↑' : '↓') : '↕'}</button></th>)}</tr></thead><tbody>{rows.map(row => <tr key={row.isin}>{columns.map(([key]) => <td key={key}>{key === 'price' ? formatRupees(row.price) : row[key] ?? 'Unmatched'}</td>)}</tr>)}</tbody></table></div></>}</section>;
 }
 function InstrumentListings() {
   const [input, setInput] = useState('');
   const [search, setSearch] = useState('');
   const [exchange, setExchange] = useState('');
-  const [sort, setSort] = useState<keyof InstrumentRow>('symbol');
+  const [sort, setSort] = useState<keyof InstrumentRow | 'price'>('symbol');
   const [direction, setDirection] = useState<'asc' | 'desc'>('asc');
   const [offset, setOffset] = useState(0);
   const [data, setData] = useState<{ items: InstrumentRow[]; total: number; snapshot_id: number | null } | null>(null);
@@ -39,7 +70,7 @@ function InstrumentListings() {
   const limit = 25;
   useEffect(() => {
     const controller = new AbortController();
-    const query = new URLSearchParams({ search, exchange, sort, direction, offset: String(offset), limit: String(limit) });
+    const query = new URLSearchParams({ search, exchange, sort: sort === 'price' ? 'symbol' : sort, direction: sort === 'price' ? 'asc' : direction, offset: String(offset), limit: String(limit) });
     setLoading(true); setError(''); setData(null);
     fetch(`/api/v1/instruments?${query}`, { signal: controller.signal }).then(async response => {
       if (!response.ok) throw new Error('Could not load listings. Check the backend and database.');
@@ -47,119 +78,117 @@ function InstrumentListings() {
     }).then(result => { setData(result); setLoading(false); }).catch(err => { if (err.name !== 'AbortError') { setError(err.message); setLoading(false); } });
     return () => controller.abort();
   }, [search, exchange, sort, direction, offset]);
-  const columns: [keyof InstrumentRow, string][] = [['symbol', 'Symbol'], ['name', 'Name'], ['exchange', 'Exchange'], ['instrument_token', 'Instrument token'], ['tick_size', 'Tick size'], ['lot_size', 'Lot size']];
-  return <section className="card"><h2>Instrument listings</h2><p>Kite EQ listings from the latest saved snapshot. Stock eligibility and index membership are not yet verified.</p><form className="instrument-filters" onSubmit={event => { event.preventDefault(); setOffset(0); setSearch(input); }}><label htmlFor="instrument-search">Search symbol or name</label><input id="instrument-search" value={input} onChange={event => setInput(event.target.value)} /><button type="submit">Search</button><label htmlFor="instrument-exchange">Exchange</label><select id="instrument-exchange" value={exchange} onChange={event => { setOffset(0); setExchange(event.target.value); }}><option value="">All exchanges</option><option value="NSE">NSE</option><option value="BSE">BSE</option></select></form>{loading && <p role="status">Loading listings…</p>}{error && <p role="alert">{error}</p>}{data && <>{data.snapshot_id === null ? <p>Sync instruments to create a snapshot.</p> : data.total === 0 ? <p>No matching listings.</p> : <><div className="table-wrap"><table><thead><tr>{columns.map(([key, label]) => <th key={key} aria-sort={sort === key ? (direction === 'asc' ? 'ascending' : 'descending') : 'none'}><button className="sort-button" onClick={() => { setOffset(0); if (sort === key) setDirection(direction === 'asc' ? 'desc' : 'asc'); else { setSort(key); setDirection('asc'); } }}>{label} {sort === key ? (direction === 'asc' ? '↑' : '↓') : '↕'}</button></th>)}</tr></thead><tbody>{data.items.map(row => <tr key={`${row.exchange}-${row.symbol}`}>{columns.map(([key]) => <td key={key}>{row[key]}</td>)}</tr>)}</tbody></table></div><p>Showing {offset + 1}–{offset + data.items.length} of {data.total} listings.</p><div className="pagination"><button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - limit))}>Previous</button><button disabled={offset + limit >= data.total} onClick={() => setOffset(offset + limit)}>Next</button></div></>}</>}</section>;
+  const quotes = useQuotes((data?.items ?? []).map(row => `${row.exchange}:${row.symbol}`));
+  const columns: [keyof InstrumentRow | 'price', string][] = [['symbol', 'Symbol'], ['name', 'Name'], ['exchange', 'Exchange'], ['price', 'Last price (page)'], ['instrument_token', 'Instrument token'], ['tick_size', 'Tick size'], ['lot_size', 'Lot size']];
+  const displayed = [...(data?.items ?? [])].sort((a, b) => { if (sort !== 'price') return 0; const x = quotes.result?.prices[`${a.exchange}:${a.symbol}`] ?? null; const y = quotes.result?.prices[`${b.exchange}:${b.symbol}`] ?? null; if (x == null) return y == null ? 0 : 1; if (y == null) return -1; return (x - y) * (direction === 'asc' ? 1 : -1); });
+  return <section className="card"><h2>Instrument listings</h2><p>Kite EQ listings from the latest saved snapshot. Stock eligibility and index membership are not yet verified.</p><form className="instrument-filters" onSubmit={event => { event.preventDefault(); setOffset(0); setSearch(input); }}><label htmlFor="instrument-search">Search symbol or name</label><input id="instrument-search" value={input} onChange={event => setInput(event.target.value)} /><button type="submit">Search</button><label htmlFor="instrument-exchange">Exchange</label><select id="instrument-exchange" value={exchange} onChange={event => { setOffset(0); setExchange(event.target.value); }}><option value="">All exchanges</option><option value="NSE">NSE</option><option value="BSE">BSE</option></select></form>{loading && <p role="status">Loading listings…</p>}{data && <p role="status">{quotes.message || (quotes.result ? `Price snapshots completed ${formatTime(quotes.result.retrieved_at)}; retrieval may span multiple batches. Last-trade times are not provided and prices may be stale.` : '')} Price sorting applies to the current page.</p>}{error && <p role="alert">{error}</p>}{data && <>{data.snapshot_id === null ? <p>Sync instruments to create a snapshot.</p> : data.total === 0 ? <p>No matching listings.</p> : <><div className="table-wrap"><table><thead><tr>{columns.map(([key, label]) => <th key={key} aria-sort={sort === key ? (direction === 'asc' ? 'ascending' : 'descending') : 'none'}><button className="sort-button" onClick={() => { setOffset(0); if (sort === key) setDirection(direction === 'asc' ? 'desc' : 'asc'); else { setSort(key); setDirection('asc'); } }}>{label} {sort === key ? (direction === 'asc' ? '↑' : '↓') : '↕'}</button></th>)}</tr></thead><tbody>{displayed.map(row => <tr key={`${row.exchange}-${row.symbol}`}>{columns.map(([key]) => <td key={key}>{key === 'price' ? formatRupees(quotes.result?.prices[`${row.exchange}:${row.symbol}`] ?? null) : key === 'tick_size' ? formatRupees(row.tick_size, 6) : row[key]}</td>)}</tr>)}</tbody></table></div><p>Showing {offset + 1}–{offset + data.items.length} of {data.total} listings.</p><div className="pagination"><button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - limit))}>Previous</button><button disabled={offset + limit >= data.total} onClick={() => setOffset(offset + limit)}>Next</button></div></>}</>}</section>;
 }
 function PortfolioTable({ title, rows }: { title: string; rows: PortfolioRow[] }) {
   const [sort, setSort] = useState<keyof PortfolioRow>('tradingsymbol');
   const [ascending, setAscending] = useState(true);
   const columns: [keyof PortfolioRow, string][] = [['tradingsymbol', 'Symbol'], ['exchange', 'Exchange'], ['quantity', 'Quantity'], ['t1_quantity', 'T1 quantity'], ['average_price', 'Average ₹'], ['last_price', 'Last ₹'], ['pnl', 'P&L ₹']];
   const sorted = [...rows].sort((a, b) => { const x = a[sort], y = b[sort]; if (x == null) return y == null ? 0 : 1; if (y == null) return -1; return (typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y))) * (ascending ? 1 : -1); });
-  return <section className="card"><h2>{title}</h2>{rows.length === 0 ? <p>No records returned.</p> : <div className="table-wrap"><table><thead><tr>{columns.map(([key, label]) => <th key={key} aria-sort={sort === key ? (ascending ? 'ascending' : 'descending') : 'none'}><button className="sort-button" onClick={() => { if (sort === key) setAscending(!ascending); else { setSort(key); setAscending(true); } }}>{label} {sort === key ? (ascending ? '↑' : '↓') : '↕'}</button></th>)}</tr></thead><tbody>{sorted.map((row, index) => <tr key={`${row.exchange}-${row.tradingsymbol}-${index}`}>{columns.map(([key]) => <td key={key}>{row[key] ?? '—'}</td>)}</tr>)}</tbody></table></div>}</section>;
+  return <section className="card"><h2>{title}</h2>{rows.length === 0 ? <p>No records returned.</p> : <div className="table-wrap"><table><thead><tr>{columns.map(([key, label]) => <th key={key} aria-sort={sort === key ? (ascending ? 'ascending' : 'descending') : 'none'}><button className="sort-button" onClick={() => { if (sort === key) setAscending(!ascending); else { setSort(key); setAscending(true); } }}>{label} {sort === key ? (ascending ? '↑' : '↓') : '↕'}</button></th>)}</tr></thead><tbody>{sorted.map((row, index) => <tr key={`${row.exchange}-${row.tradingsymbol}-${index}`}>{columns.map(([key]) => <td key={key}>{key === 'average_price' || key === 'last_price' || key === 'pnl' ? formatRupees(row[key]) : row[key] ?? '—'}</td>)}</tr>)}</tbody></table></div>}</section>;
 }
 
+type Page = 'dashboard' | 'universe' | 'instruments' | 'portfolio' | 'settings';
+const pages: { id: Page; label: string; icon: string; description: string }[] = [
+  { id: 'dashboard', label: 'Overview', icon: '◫', description: 'A clear view of your research workspace.' },
+  { id: 'universe', label: 'Market indices', icon: '◉', description: 'Explore index constituents and snapshots.' },
+  { id: 'instruments', label: 'Instruments', icon: '▤', description: 'Browse the latest Kite instrument master.' },
+  { id: 'portfolio', label: 'Portfolio', icon: '▣', description: 'Your holdings and positions, in one place.' },
+  { id: 'settings', label: 'Settings', icon: '⚙', description: 'Manage your connection and trading capital.' },
+];
+function currentPage(): Page {
+  const value = window.location.hash.slice(1) as Page;
+  return pages.some(page => page.id === value) ? value : 'dashboard';
+}
+function formatTime(value: string | null) {
+  return value ? `${new Date(value).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' })} IST` : 'Not available';
+}
 function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem('theme') === 'dark' ? 'dark' : 'light');
-  const [password, setPassword] = useState('');
-  // Temporarily bypass the sign-in screen for local development.
-  const [signedIn, setSignedIn] = useState(true);
-  const [message, setMessage] = useState('');
+  const [page, setPage] = useState<Page>(currentPage);
+  const indices = [{ code: 'nifty50', name: 'NIFTY 50' }, { code: 'niftynext50', name: 'NIFTY Next 50' }, { code: 'nifty100', name: 'NIFTY 100' }, { code: 'niftymidcap150', name: 'NIFTY Midcap 150' }, { code: 'niftysmallcap250', name: 'NIFTY Smallcap 250' }];
+  const [indexTab, setIndexTab] = useState('nifty50');
   const [capital, setCapital] = useState('');
   const [capitalMessage, setCapitalMessage] = useState('');
   const [kiteStatus, setKiteStatus] = useState('Checking connection…');
+  const [kiteConnected, setKiteConnected] = useState(false);
   const [portfolio, setPortfolio] = useState<{ holdings: PortfolioRow[]; positions: PortfolioRow[]; retrieved_at: string } | null>(null);
   const [portfolioMessage, setPortfolioMessage] = useState('');
   const [instrumentMessage, setInstrumentMessage] = useState('Checking instrument data…');
-  const [showInstruments, setShowInstruments] = useState(false);
+  const [instrumentCount, setInstrumentCount] = useState<number | null>(null);
+  const [instrumentTime, setInstrumentTime] = useState<string | null>(null);
+  const [universeStatus, setUniverseStatus] = useState('Checking universe…');
+  const [indexCoverage, setIndexCoverage] = useState<number | null>(null);
+  const [databaseStatus, setDatabaseStatus] = useState('Checking…');
+  const [syncBusy, setSyncBusy] = useState(false);
+  useEffect(() => { const onHash = () => setPage(currentPage()); window.addEventListener('hashchange', onHash); return () => window.removeEventListener('hashchange', onHash); }, []);
   async function instrumentStatus() {
     try {
-      const response = await fetch('/api/v1/instruments/status');
-      if (!response.ok) throw new Error();
-      const data = await response.json();
-      setInstrumentMessage(data.retrieved_at ? `${data.count} listings; retrieved ${new Date(data.retrieved_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST.` : 'No instrument snapshot yet.');
-    } catch { setInstrumentMessage('Instrument database unavailable. Check the database and migrations.'); }
+      const response = await fetch('/api/v1/instruments/status'); if (!response.ok) throw new Error();
+      const data = await response.json(); setInstrumentCount(data.snapshot_id == null ? null : data.count); setInstrumentTime(data.retrieved_at);
+      setInstrumentMessage(data.retrieved_at ? `Last synced ${formatTime(data.retrieved_at)}` : 'No instrument snapshot yet.');
+    } catch { setInstrumentCount(null); setInstrumentTime(null); setInstrumentMessage('Instrument database unavailable.'); }
   }
-  useEffect(() => { void instrumentStatus(); }, []);
+  async function refreshOverview() {
+    try { const response = await fetch('/api/v1/universe/indices'); if (!response.ok) throw new Error(); const data = await response.json(); const available = data.indices.filter((item: { snapshot: unknown }) => item.snapshot); setIndexCoverage(available.length); setUniverseStatus(`${available.length} of ${data.indices.length} index snapshots available`); }
+    catch { setIndexCoverage(null); setUniverseStatus('Index data unavailable.'); }
+    try { const response = await fetch('/health/ready'); setDatabaseStatus(response.ok ? 'Available' : 'Unavailable'); } catch { setDatabaseStatus('Unavailable'); }
+  }
+  useEffect(() => { void instrumentStatus(); void refreshOverview(); }, [page]);
   async function syncInstruments() {
-    setInstrumentMessage('Syncing the Kite instrument master…');
-    try {
-      const response = await fetch('/api/v1/instruments/sync', { method: 'POST' });
-      if (!response.ok) throw new Error(response.status === 401 ? 'Reconnect Kite before syncing.' : 'Sync failed. Check Kite, database and migrations.');
-      await instrumentStatus();
-    } catch (error) { setInstrumentMessage(error instanceof Error ? error.message : 'Sync failed.'); }
+    setSyncBusy(true); setInstrumentMessage('Syncing the Kite instrument master…');
+    try { const response = await fetch('/api/v1/instruments/sync', { method: 'POST' }); if (!response.ok) throw new Error(response.status === 401 ? 'Reconnect Kite before syncing.' : 'Sync failed. Check Kite, database and migrations.'); await instrumentStatus(); }
+    catch (error) { setInstrumentMessage(error instanceof Error ? error.message : 'Sync failed.'); } finally { setSyncBusy(false); }
   }
-  async function loadPortfolio() {
-    setPortfolioMessage('Loading portfolio…');
-    try {
-      const response = await fetch('/api/v1/integrations/kite/portfolio');
-      if (!response.ok) throw new Error(response.status === 401 ? 'Kite session is missing or expired. Reconnect Kite.' : 'Portfolio data is unavailable. Try again later.');
-      setPortfolio(await response.json()); setPortfolioMessage('');
-    } catch (error) { setPortfolio(null); setPortfolioMessage(error instanceof Error ? error.message : 'Portfolio data is unavailable.'); }
+  const [portfolioBusy, setPortfolioBusy] = useState(false);
+  useEffect(() => {
+    fetch('/api/v1/portfolio/latest').then(async response => {
+      if (!response.ok) throw new Error();
+      const data = await response.json(); setPortfolio(data.snapshot);
+    }).catch(() => setPortfolioMessage('Saved portfolio unavailable. Check the database and migrations.'));
+  }, []);
+  async function refreshPortfolio() {
+    setPortfolioBusy(true); setPortfolioMessage('Refreshing portfolio from Kite…');
+    try { const response = await fetch('/api/v1/portfolio/refresh', { method: 'POST' }); if (!response.ok) throw new Error(response.status === 401 ? 'Kite session is missing or expired. Reconnect Kite in Settings.' : 'Refresh failed. The saved snapshot is unchanged.'); const data = await response.json(); setPortfolio(data.snapshot); setPortfolioMessage('Portfolio refreshed and saved.'); }
+    catch (error) { setPortfolioMessage(error instanceof Error ? error.message : 'Refresh failed. The saved snapshot is unchanged.'); } finally { setPortfolioBusy(false); }
   }
   async function refreshKite() {
-    try {
-      const response = await fetch('/api/v1/integrations/kite/status');
-      if (!response.ok) throw new Error();
-      const data = await response.json();
-      setKiteStatus(!data.configured ? 'Add Kite credentials to .env and restart the backend.' : data.session === 'connected_unverified' ? 'Session established; live data not yet verified.' : 'Not connected.');
-    } catch { setKiteStatus('Backend connection unavailable.'); }
+    try { const response = await fetch('/api/v1/integrations/kite/status'); if (!response.ok) throw new Error(); const data = await response.json(); setKiteConnected(data.session === 'connected_unverified'); setKiteStatus(!data.configured ? 'Add Kite credentials to .env and restart the backend.' : data.session === 'connected_unverified' ? 'Session saved; validity not yet verified.' : 'Not connected.'); }
+    catch { setKiteConnected(false); setKiteStatus('Connection status unavailable.'); }
   }
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const token = params.get('request_token'); const state = params.get('state');
+    const params = new URLSearchParams(window.location.search); const token = params.get('request_token'); const state = params.get('state');
     if (window.location.pathname === '/kite/callback') {
-      window.history.replaceState({}, '', '/');
+      window.history.replaceState({}, '', '/#settings'); setPage('settings');
       if (!token || !state || params.get('status') !== 'success') { setKiteStatus('Kite login was cancelled or incomplete.'); return; }
       setKiteStatus('Completing Kite connection…');
-      fetch('/api/v1/integrations/kite/callback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ state, request_token: token }) }).then(response => {
-        if (!response.ok) throw new Error();
-        return refreshKite();
-      }).catch(() => setKiteStatus('Kite connection failed or expired. Please try again.'));
+      fetch('/api/v1/integrations/kite/callback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ state, request_token: token }) }).then(response => { if (!response.ok) throw new Error(); return refreshKite(); }).catch(() => setKiteStatus('Kite connection failed or expired. Please try again.'));
     } else { void refreshKite(); }
   }, []);
-  async function connectKite() {
-    try {
-      const response = await fetch('/api/v1/integrations/kite/connect', { method: 'POST' });
-      if (!response.ok) throw new Error();
-      const data = await response.json(); window.location.assign(data.login_url);
-    } catch { setKiteStatus('Could not start Kite login. Check the Kite credentials and encryption key in .env, then restart the backend.'); }
-  }
-  async function disconnectKite() {
-    try {
-      const response = await fetch('/api/v1/integrations/kite/disconnect', { method: 'POST' });
-      if (!response.ok) throw new Error();
-      setPortfolio(null); await refreshKite();
-    } catch { setKiteStatus('Could not clear local session.'); }
-  }
-  useEffect(() => {
-    if (!signedIn) return;
-    fetch('/api/v1/settings/capital').then(async response => {
-      if (!response.ok) throw new Error('Could not load trading capital. Check the database and migrations.');
-      const data = await response.json();
-      setCapital(data.trading_capital ?? '');
-    }).catch(error => setCapitalMessage(error.message));
-  }, [signedIn]);
+  async function connectKite() { try { const response = await fetch('/api/v1/integrations/kite/connect', { method: 'POST' }); if (!response.ok) throw new Error(); const data = await response.json(); window.location.assign(data.login_url); } catch { setKiteStatus('Could not start Kite login. Check credentials and encryption key in .env.'); } }
+  async function disconnectKite() { try { const response = await fetch('/api/v1/integrations/kite/disconnect', { method: 'POST' }); if (!response.ok) throw new Error(); await refreshKite(); } catch { setKiteStatus('Could not clear local session.'); } }
+  useEffect(() => { fetch('/api/v1/settings/capital').then(async response => { if (!response.ok) throw new Error(); const data = await response.json(); setCapital(data.trading_capital ?? ''); }).catch(() => setCapitalMessage('Could not load trading capital. Check the database and migrations.')); }, []);
   async function saveCapital(event: React.FormEvent) {
     event.preventDefault(); setCapitalMessage('');
-    try {
-      const response = await fetch('/api/v1/settings/capital', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ trading_capital: capital }) });
-      if (!response.ok) throw new Error(response.status === 422 ? 'Enter a positive amount with at most two decimal places.' : 'Could not save. Check the database and migrations.');
-      const data = await response.json(); setCapital(data.trading_capital); setCapitalMessage('Trading capital saved.');
-    } catch (error) { setCapitalMessage(error instanceof Error ? error.message : 'Could not save.'); }
-  }
-  async function login(event: React.FormEvent) {
-    event.preventDefault();
-    try {
-      const response = await fetch('/api/v1/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) });
-      if (response.status === 401) throw new Error('Incorrect application password. Check APP_PASSWORD in the project .env file.');
-      if (response.status === 403) throw new Error('Sign-in was blocked because the dashboard address is not permitted. Open http://localhost:5173.');
-      if (!response.ok) throw new Error('The backend could not complete sign-in. Check that the API is running.');
-      setPassword(''); setSignedIn(true); setMessage('');
-    } catch (error) { setMessage(error instanceof Error ? error.message : 'Connection failed.'); }
+    try { const response = await fetch('/api/v1/settings/capital', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ trading_capital: capital }) }); if (!response.ok) throw new Error(response.status === 422 ? 'Enter a positive amount with at most two decimal places.' : 'Could not save. Check the database and migrations.'); const data = await response.json(); setCapital(data.trading_capital); setCapitalMessage('Trading capital saved.'); }
+    catch (error) { setCapitalMessage(error instanceof Error ? error.message : 'Could not save.'); }
   }
   function toggleTheme() { const next = theme === 'light' ? 'dark' : 'light'; setTheme(next); localStorage.setItem('theme', next); }
-  return <main data-theme={theme}><header><div><p className="eyebrow">PERSONAL RESEARCH WORKSPACE</p><h1>Indian Stock Analysis</h1></div><button className="theme-toggle" onClick={toggleTheme} aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`} title={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`}><span aria-hidden="true">{theme === 'light' ? '☾' : '☀'}</span></button></header>
-    {!signedIn ? <section className="card login"><h2>Sign in</h2><p>Enter the local application password configured in your environment.</p><form onSubmit={login}><label htmlFor="password">Password</label><input id="password" type="password" value={password} onChange={event => setPassword(event.target.value)} required /><button type="submit">Sign in</button></form>{message && <p role="alert">{message}</p>}</section> : <><section className="notice"><strong>Foundation in development</strong><p>Portfolio data is read-only. Market analysis and recommendations are not yet available. No orders can be placed.</p></section><div className="grid"><section className="card"><h2>Instrument master</h2><p role="status">{instrumentMessage}</p><button onClick={syncInstruments}>Sync instruments</button> <button onClick={() => setShowInstruments(!showInstruments)}>{showInstruments ? "Hide listings" : "View listings"}</button><p>NSE/BSE listings classified as EQ by Kite; stock eligibility and NIFTY 50 membership are not yet verified.</p></section><section className="card"><h2>Zerodha connection</h2><p role="status">{kiteStatus}</p><button onClick={connectKite}>Connect Kite</button> <button onClick={disconnectKite}>Clear local session</button><p><button onClick={loadPortfolio}>Load portfolio</button></p><p role="status">{portfolioMessage}</p></section><section className="card"><h2>Trading capital</h2><p>Set the amount available for trading in rupees.</p><form onSubmit={saveCapital}><label htmlFor="capital">Amount (₹)</label><input id="capital" type="number" min="0.01" step="0.01" value={capital} onChange={event => setCapital(event.target.value)} required /><button type="submit">Save capital</button></form>{capitalMessage && <p role="status">{capitalMessage}</p>}</section><section className="card"><h2>Research and backtesting</h2><p>Historical data and analysis are not available yet.</p></section></div><NiftyUniverse />{showInstruments && <InstrumentListings key={instrumentMessage} />}{portfolio && <><p>Broker snapshot retrieved {new Date(portfolio.retrieved_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST. Prices may be delayed or stale. Holdings and positions can overlap and are not aggregated.</p><PortfolioTable title="Holdings" rows={portfolio.holdings}/><PortfolioTable title="Cash equity positions (net)" rows={portfolio.positions}/></>}</>}
-  </main>;
+  const active = pages.find(item => item.id === page)!;
+  return <div className="app-shell" data-theme={theme}>
+    <aside className="sidebar"><a className="brand" href="#dashboard"><span className="brand-mark">◈</span><span><strong>Market Lens</strong><small>INDIA EQUITY RESEARCH</small></span></a><div className="nav-label">WORKSPACE</div><nav aria-label="Main navigation">{pages.map(item => <a href={`#${item.id}`} key={item.id} className={`nav-link ${page === item.id ? 'active' : ''}`} aria-current={page === item.id ? 'page' : undefined}><span className="nav-icon" aria-hidden="true">{item.icon}</span>{item.label}</a>)}</nav><div className="sidebar-bottom"><span className="sidebar-badge">LOCAL WORKSPACE</span><p>Research with clarity.<br/>Execute on your terms.</p></div></aside>
+    <div className="main-area"><header className="topbar"><span>YOUR RESEARCH WORKSPACE</span><div className="top-actions"><span className="readonly-pill"><span className="status-dot"/> Recommendation only</span><button className="theme-toggle" onClick={toggleTheme} aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`} title={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`}>{theme === 'light' ? '☾' : '☀'}</button></div></header>
+      <main className="content"><div className="page-heading"><div><p className="eyebrow">{page === 'dashboard' ? 'WORKSPACE OVERVIEW' : 'RESEARCH WORKSPACE'}</p><h1>{active.label === 'Overview' ? 'Good to see you.' : active.label}</h1><p>{active.description}</p></div>{page === 'dashboard' && <span className="heading-tag">NSE <span> / </span> BSE</span>}</div>
+      {page === 'dashboard' && <><div className="summary-grid"><a className="metric-card" href="#settings"><span className="metric-icon">◈</span><span className="metric-label">KITE CONNECTION</span><strong>{kiteConnected ? 'Session saved' : kiteStatus === 'Not connected.' ? 'Not connected' : 'Unavailable'}</strong><span className="metric-detail">{kiteStatus}</span></a><a className="metric-card" href="#universe"><span className="metric-icon blue">◉</span><span className="metric-label">MARKET INDICES</span><strong>{indexCoverage === null ? 'Unavailable' : `${indexCoverage} indices available`}</strong><span className="metric-detail">{universeStatus}</span></a><a className="metric-card" href="#instruments"><span className="metric-icon violet">▤</span><span className="metric-label">INSTRUMENT MASTER</span><strong>{instrumentCount === null ? 'Unavailable' : `${instrumentCount.toLocaleString('en-IN')} listings`}</strong><span className="metric-detail">{instrumentTime ? `Synced ${formatTime(instrumentTime)}` : instrumentMessage}</span></a><a className="metric-card" href="#settings"><span className="metric-icon amber">₹</span><span className="metric-label">TRADING CAPITAL</span><strong>{capital ? `₹${Number(capital).toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : 'Not set'}</strong><span className="metric-detail">{capitalMessage && !capital ? capitalMessage : 'Configured allocation'}</span></a></div>
+        <div className="dashboard-grid"><section className="card status-panel"><div className="section-top"><div><p className="eyebrow">SYSTEM HEALTH</p><h2>Data &amp; connections</h2></div><span className="subtle-tag">CURRENT STATUS</span></div><div className="status-row"><div><strong>Kite Connect</strong><p>Broker connection and portfolio access</p></div><span className={`status-badge ${kiteConnected ? 'soft-green' : ''}`}>{kiteConnected ? <><span className="status-dot"/>Session saved · unverified</> : kiteStatus === 'Not connected.' ? 'Not connected' : 'Unavailable'}</span></div><div className="status-row"><div><strong>PostgreSQL</strong><p>Primary data storage</p></div><span className={`status-badge ${databaseStatus === 'Available' ? 'soft-green' : ''}`}>{databaseStatus === 'Available' && <span className="status-dot"/>}{databaseStatus}</span></div><div className="status-row"><div><strong>Portfolio snapshot</strong><p>{portfolio ? `Retrieved ${formatTime(portfolio.retrieved_at)}` : "No saved portfolio snapshot yet."}</p></div><span className={`status-badge ${portfolio ? "soft-green" : ""}`}>{portfolio ? <><span className="status-dot"/>Available</> : "Not available"}</span></div><div className="status-row"><div><strong>Historical prices</strong><p>Market data for analysis and backtesting</p></div><span className="status-badge">Not available</span></div><div className="status-row"><div><strong>Market analysis</strong><p>Signals, scoring and recommendations</p></div><span className="status-badge">Not available</span></div></section>
+        <section className="card quick-panel"><p className="eyebrow">GET STARTED</p><h2>Your workspace</h2><p className="section-copy">Everything you need to keep your research data organized.</p><a className="quick-link" href="#universe"><span className="quick-icon">◉</span><span><strong>Explore market indices</strong><small>View your current universe</small></span><span className="chevron">›</span></a><a className="quick-link" href="#instruments"><span className="quick-icon">▤</span><span><strong>Browse instruments</strong><small>Search NSE and BSE listings</small></span><span className="chevron">›</span></a><a className="quick-link" href="#portfolio"><span className="quick-icon">▣</span><span><strong>View portfolio</strong><small>Review holdings and positions</small></span><span className="chevron">›</span></a></section></div><div className="info-banner"><span className="info-icon">i</span><div><strong>Built for thoughtful decisions</strong><p>Market analysis is still in development. Portfolio data is read-only and no orders can be placed.</p></div></div></>}
+      {page === 'universe' && <><div className="index-navigation" aria-label="Market index selection">{indices.map(item => <button key={item.code} className={item.code === indexTab ? 'index-tab index-active' : 'index-tab'} aria-pressed={item.code === indexTab} onClick={() => setIndexTab(item.code)}>{item.name}</button>)}</div><NiftyUniverse key={indexTab} indexCode={indexTab} indexName={indices.find(item => item.code === indexTab)!.name} /></>}
+      {page === 'instruments' && <><section className="card section-intro"><div><p className="eyebrow">DATA SOURCE · KITE CONNECT</p><h2>Instrument master</h2><p>{instrumentMessage} NSE/BSE listings classified as EQ by Kite; stock eligibility and index membership are not yet verified.</p></div><button onClick={syncInstruments} disabled={syncBusy}>{syncBusy ? 'Syncing…' : 'Sync instruments'}</button></section><InstrumentListings key={instrumentMessage}/></>}
+      {page === 'portfolio' && <><section className="card section-intro"><div><p className="eyebrow">ZERODHA · READ ONLY</p><h2>Portfolio snapshot</h2><p>Your latest saved holdings and net cash-equity positions.</p></div><button onClick={refreshPortfolio} disabled={portfolioBusy}>{portfolioBusy ? "Refreshing…" : "Refresh portfolio"}</button></section>{portfolioMessage && <p role="status">{portfolioMessage}</p>}{portfolio ? <><p className="data-note">Retrieved {formatTime(portfolio.retrieved_at)}. Saved snapshot: prices can become stale. Holdings and positions can overlap and are not aggregated.</p><PortfolioTable title="Holdings" rows={portfolio.holdings}/><PortfolioTable title="Cash equity positions (net)" rows={portfolio.positions}/></> : <section className="card empty-state"><span className="empty-icon">▣</span><h2>Your portfolio, when you need it.</h2><p>Refresh from Kite once to save a read-only snapshot here.</p></section>}</>}
+      {page === 'settings' && <div className="settings-grid"><section className="card"><p className="eyebrow">BROKER CONNECTION</p><h2>Kite Connect</h2><p>{kiteStatus}</p><div className="button-row"><button onClick={connectKite}>Connect Kite</button><button className="secondary-button" onClick={disconnectKite}>Clear local session</button></div><p className="data-note">Clearing the local session does not revoke it at Zerodha.</p></section><section className="card"><p className="eyebrow">CAPITAL CONFIGURATION</p><h2>Trading capital</h2><p>Set the amount available for your research and future risk calculations.</p><form className="capital-form" onSubmit={saveCapital}><label htmlFor="capital">Amount (₹)</label><input id="capital" type="number" min="0.01" step="0.01" value={capital} onChange={event => setCapital(event.target.value)} required /><button type="submit">Save capital</button></form>{capitalMessage && <p role="status">{capitalMessage}</p>}</section></div>}
+      <footer className="footer"><span>MARKET LENS <span className="footer-dot">·</span> PERSONAL RESEARCH</span><span>Data shown as available from connected sources</span></footer></main></div></div>;
 }
 createRoot(document.getElementById('root')!).render(<App />);

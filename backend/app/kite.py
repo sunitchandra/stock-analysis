@@ -7,6 +7,9 @@ import io
 import os
 import secrets
 import time
+import math
+import re
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
@@ -19,6 +22,8 @@ from pydantic import BaseModel, Field
 router = APIRouter(prefix="/api/v1/integrations/kite")
 _pending: dict[str, float] = {}
 _access_token: str | None = None
+_quote_lock = threading.Lock()
+_last_quote_request = 0.0
 
 
 def _session_path() -> Path:
@@ -148,8 +153,7 @@ def _get_broker_data(path: str):
         raise HTTPException(502, "Kite data unavailable; retry later") from exc
 
 
-@router.get("/portfolio")
-def portfolio():
+def fetch_portfolio():
     holdings = _get_broker_data("/portfolio/holdings")
     positions = _get_broker_data("/portfolio/positions")
     if not isinstance(holdings, list) or not isinstance(positions, dict) or not isinstance(positions.get("net"), list):
@@ -163,6 +167,44 @@ def portfolio():
         "positions": [clean(row) for row in positions["net"] if isinstance(row, dict) and row.get("exchange") in {"NSE", "BSE"} and row.get("product") == "CNC"],
         "retrieved_at": datetime.now(timezone.utc).isoformat(),
     }
+
+
+class QuoteRequest(BaseModel):
+    instruments: list[str] = Field(min_length=1, max_length=100)
+
+
+@router.post("/quotes")
+def quote_snapshot(payload: QuoteRequest):
+    global _last_quote_request
+    keys = list(dict.fromkeys(payload.instruments))
+    if any(not re.fullmatch(r"(?:NSE|BSE):[^\s:]{1,80}", key) for key in keys):
+        raise HTTPException(422, "Invalid exchange or symbol")
+    token = _current_token()
+    if not token:
+        raise HTTPException(401, "Connect Kite to load prices")
+    try:
+        with _quote_lock:
+            delay = 1.05 - (time.monotonic() - _last_quote_request)
+            if delay > 0:
+                time.sleep(delay)
+            _last_quote_request = time.monotonic()
+            response = httpx.get("https://api.kite.trade/quote/ltp", params=[("i", key) for key in keys], headers={"X-Kite-Version": "3", "Authorization": f"token {os.getenv('KITE_API_KEY', '')}:{token}"}, timeout=10.0)
+        if response.status_code == 403:
+            _clear_token()
+            raise HTTPException(401, "Kite session expired; reconnect")
+        response.raise_for_status()
+        body = response.json()
+        data = body.get("data")
+        if body.get("status") != "success" or not isinstance(data, dict):
+            raise ValueError("Invalid quote response")
+        prices = {}
+        for key in keys:
+            quote = data.get(key)
+            value = quote.get("last_price") if isinstance(quote, dict) else None
+            prices[key] = value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0 else None
+        return {"prices": prices, "retrieved_at": datetime.now(timezone.utc).isoformat()}
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(502, "Kite prices unavailable; try again later") from exc
 
 
 def fetch_equity_instruments():

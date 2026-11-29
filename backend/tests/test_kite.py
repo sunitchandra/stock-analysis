@@ -48,17 +48,18 @@ def test_portfolio_keeps_holdings_and_cash_positions_separate(monkeypatch):
         data = ([{"tradingsymbol": "ABC", "exchange": "NSE", "quantity": 2}] if url.endswith("holdings") else {"net": [{"tradingsymbol": "ABC", "exchange": "NSE", "product": "CNC", "quantity": 1}, {"tradingsymbol": "FUT", "exchange": "NFO", "product": "NRML"}]})
         return httpx.Response(200, json={"status": "success", "data": data}, request=httpx.Request("GET", url))
     monkeypatch.setattr(kite.httpx, "get", get)
-    result = TestClient(app).get("/api/v1/integrations/kite/portfolio")
-    assert result.status_code == 200
-    assert len(result.json()["holdings"]) == 1
-    assert len(result.json()["positions"]) == 1
-    assert "private" not in result.text
+    result = kite.fetch_portfolio()
+    assert len(result["holdings"]) == 1
+    assert len(result["positions"]) == 1
+    assert "private" not in str(result)
 
 
 def test_expired_broker_session_is_cleared(monkeypatch):
     monkeypatch.setattr(kite, "_access_token", "private")
     monkeypatch.setattr(kite.httpx, "get", lambda url, **kwargs: httpx.Response(403, request=httpx.Request("GET", url)))
-    assert TestClient(app).get("/api/v1/integrations/kite/portfolio").status_code == 401
+    with pytest.raises(Exception) as error:
+        kite.fetch_portfolio()
+    assert error.value.status_code == 401
     assert kite._access_token is None
 
 
@@ -71,3 +72,19 @@ def test_instrument_dump_validation(monkeypatch):
     with pytest.raises(Exception) as error:
         kite.fetch_equity_instruments()
     assert error.value.status_code == 502
+
+
+def test_quote_snapshot_missing_and_invalid_prices(monkeypatch):
+    monkeypatch.setattr(kite, "_access_token", "private")
+    monkeypatch.setattr(kite, "_last_quote_request", 0.0)
+    def get(url, **kwargs):
+        return httpx.Response(200, json={"status": "success", "data": {"NSE:ABC": {"last_price": 123.5}, "BSE:XYZ": {"last_price": 0}}}, request=httpx.Request("GET", url))
+    monkeypatch.setattr(kite.httpx, "get", get)
+    client = TestClient(app)
+    headers = {"origin": "http://localhost:5173"}
+    assert client.post("/api/v1/integrations/kite/quotes", json={"instruments": ["NSE:ABC"]}).status_code == 403
+    response = client.post("/api/v1/integrations/kite/quotes", headers=headers, json={"instruments": ["NSE:ABC", "BSE:XYZ", "NSE:MISSING"]})
+    assert response.status_code == 200
+    assert response.json()["prices"] == {"NSE:ABC": 123.5, "BSE:XYZ": None, "NSE:MISSING": None}
+    assert "retrieved_at" in response.json()
+    assert client.post("/api/v1/integrations/kite/quotes", headers=headers, json={"instruments": ["NFO:ABC"]}).status_code == 422

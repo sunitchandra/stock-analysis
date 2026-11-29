@@ -8,11 +8,21 @@ import httpx
 from fastapi import HTTPException
 
 SOURCE_URL = "https://nsearchives.nseindia.com/content/indices/ind_nifty50list.csv"
+INDICES = {
+    "nifty50": ("NIFTY 50", SOURCE_URL, 50),
+    "niftynext50": ("NIFTY Next 50", "https://nsearchives.nseindia.com/content/indices/ind_niftynext50list.csv", 50),
+    "nifty100": ("NIFTY 100", "https://nsearchives.nseindia.com/content/indices/ind_nifty100list.csv", 100),
+    "niftymidcap150": ("NIFTY Midcap 150", "https://nsearchives.nseindia.com/content/indices/ind_niftymidcap150list.csv", 150),
+    "niftysmallcap250": ("NIFTY Smallcap 250", "https://nsearchives.nseindia.com/content/indices/ind_niftysmallcap250list.csv", 250),
+}
 
 
-def fetch_constituents():
+def fetch_constituents(index_code="nifty50"):
+    if index_code not in INDICES:
+        raise HTTPException(404, "Unknown index")
+    _, source_url, expected_count = INDICES[index_code]
     try:
-        response = httpx.get(SOURCE_URL, timeout=20, follow_redirects=False, headers={"User-Agent": "Mozilla/5.0", "Accept": "text/csv"})
+        response = httpx.get(source_url, timeout=20, follow_redirects=False, headers={"User-Agent": "Mozilla/5.0", "Accept": "text/csv"})
         response.raise_for_status()
         content = response.content
         if len(content) > 100_000:
@@ -28,7 +38,7 @@ def fetch_constituents():
                 raise ValueError("Invalid or duplicate constituent")
             symbols.add(symbol); isins.add(isin)
             rows.append({"symbol": symbol, "isin": isin, "name": name, "industry": industry, "series": series})
-        if not 45 <= len(rows) <= 55:
+        if not expected_count - 5 <= len(rows) <= expected_count + 5:
             raise ValueError("Unexpected constituent count")
         return rows, hashlib.sha256(content).hexdigest()
     except (httpx.HTTPError, UnicodeError, ValueError, KeyError) as exc:
