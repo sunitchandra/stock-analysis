@@ -10,7 +10,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import JSON, BigInteger, Column, Date, DateTime, ForeignKey, Integer, MetaData, Numeric, String, Table, UniqueConstraint, create_engine, func, select, text
 from starlette.middleware.sessions import SessionMiddleware
-from app import kite, nifty, historical, reference_data, portfolio_summary
+from app import action_review, kite, nifty, historical, reference_data, portfolio_summary
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env", override=False)
 
@@ -415,4 +415,22 @@ def reference_records(kind: str, search: str = Query(default="", max_length=80),
         total = connection.scalar(select(func.count()).select_from(table).where(*filters))
         order = column.asc() if direction == "asc" else column.desc()
         rows = connection.execute(select(table).where(*filters).order_by(order, table.c.id).offset(offset).limit(limit)).mappings().all()
-    return {"items": [dict(row) for row in rows], "total": total}
+    items = [dict(row) for row in rows]
+    if kind == "corporate_actions":
+        # Source rows contain no ISIN: compare current EQ symbols only and never
+        # infer historical identity or apply adjustments from a text description.
+        identities = identity_report()["items"]
+        by_symbol = {}
+        for item in identities:
+            symbol = item["nse_symbol"]
+            if symbol:
+                by_symbol.setdefault(symbol, []).append(item)
+        with engine.connect() as connection:
+            for item in items:
+                matches = by_symbol.get(item["symbol"], []) if item["series"] == "EQ" else []
+                item["possible_category"] = action_review.possible_category(item["purpose"])
+                item["identity_match"] = "current_symbol_candidate" if len(matches) == 1 else ("ambiguous" if len(matches) > 1 else "not_matched")
+                item["candidate_isin"] = matches[0]["isin"] if len(matches) == 1 else None
+                item["history_overlap"] = bool(connection.scalar(select(func.count()).select_from(history_runs).where(history_runs.c.isin == item["candidate_isin"], history_runs.c.status == "complete", history_runs.c.requested_from <= item["ex_date"], history_runs.c.requested_to >= item["ex_date"]))) if item["candidate_isin"] else None
+                item["review_status"] = "unverified"
+    return {"items": items, "total": total}
