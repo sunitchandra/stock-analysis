@@ -49,15 +49,8 @@ def _wilder(values: np.ndarray, period: int) -> np.ndarray:
     return output
 
 
-def calculate_indicators(candles: pd.DataFrame, *, as_of: pd.Timestamp, config: IndicatorConfig = IndicatorConfig()) -> pd.DataFrame:
-    """Calculate backward-looking indicators for already-vetted completed OHLCV bars.
-
-    `candles` requires a sorted unique timezone-aware DatetimeIndex representing
-    bar end times and columns open, high, low, close, volume and is_complete.
-    `as_of` must be timezone-aware. The caller is responsible for deriving actual
-    bar ends, including special sessions, and validating data quality.
-    Warm-up or undefined values are NaN. Inputs are never mutated.
-    """
+def validate_candles(candles: pd.DataFrame, *, as_of: pd.Timestamp) -> pd.DataFrame:
+    """Validate bar shape and return a numeric copy; provenance remains the caller's responsibility."""
     required = {"open", "high", "low", "close", "volume", "is_complete"}
     if not required.issubset(candles.columns) or not isinstance(candles.index, pd.DatetimeIndex):
         raise ValueError("Expected OHLCV, completion flags and a DatetimeIndex")
@@ -82,6 +75,16 @@ def calculate_indicators(candles: pd.DataFrame, *, as_of: pd.Timestamp, config: 
         raise ValueError("Prices must be positive and volume a nonnegative integer")
     if (frame["high"] < frame[["open", "low", "close"]].max(axis=1)).any() or (frame["low"] > frame[["open", "high", "close"]].min(axis=1)).any():
         raise ValueError("Inconsistent OHLC values")
+    return frame
+
+
+def calculate_indicators(candles: pd.DataFrame, *, as_of: pd.Timestamp, config: IndicatorConfig = IndicatorConfig()) -> pd.DataFrame:
+    """Calculate backward-looking indicators for already-vetted completed OHLCV bars.
+
+    Index values represent actual bar ends. The caller must validate source,
+    adjustments and calendar coverage. Undefined values remain NaN.
+    """
+    frame = validate_candles(candles, as_of=as_of)
 
     close, high, low, volume = frame["close"], frame["high"], frame["low"], frame["volume"]
     out = pd.DataFrame(index=frame.index)
