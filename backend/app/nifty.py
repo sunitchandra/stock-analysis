@@ -4,7 +4,6 @@ import hashlib
 import io
 import re
 
-import httpx
 from fastapi import HTTPException
 
 SOURCE_URL = "https://nsearchives.nseindia.com/content/indices/ind_nifty50list.csv"
@@ -20,14 +19,17 @@ INDICES = {
 def fetch_constituents(index_code="nifty50"):
     if index_code not in INDICES:
         raise HTTPException(404, "Unknown index")
-    _, source_url, expected_count = INDICES[index_code]
+    raise HTTPException(503, "Automatic NSE downloads are disabled; import a constituent CSV instead")
+
+
+def parse_constituents(index_code: str, content: str):
+    if index_code not in INDICES:
+        raise HTTPException(404, "Unknown index")
+    _, _, expected_count = INDICES[index_code]
     try:
-        response = httpx.get(source_url, timeout=20, follow_redirects=False, headers={"User-Agent": "Mozilla/5.0", "Accept": "text/csv"})
-        response.raise_for_status()
-        content = response.content
-        if len(content) > 100_000:
+        if len(content.encode("utf-8")) > 100_000:
             raise ValueError("Unexpected response size")
-        reader = csv.DictReader(io.StringIO(content.decode("utf-8-sig")))
+        reader = csv.DictReader(io.StringIO(content.lstrip("\ufeff")))
         if not {"Company Name", "Industry", "Symbol", "Series", "ISIN Code"}.issubset(reader.fieldnames or []):
             raise ValueError("Unexpected CSV columns")
         rows, symbols, isins = [], set(), set()
@@ -40,6 +42,6 @@ def fetch_constituents(index_code="nifty50"):
             rows.append({"symbol": symbol, "isin": isin, "name": name, "industry": industry, "series": series})
         if not expected_count - 5 <= len(rows) <= expected_count + 5:
             raise ValueError("Unexpected constituent count")
-        return rows, hashlib.sha256(content).hexdigest()
-    except (httpx.HTTPError, UnicodeError, ValueError, KeyError) as exc:
-        raise HTTPException(502, "NSE constituent list unavailable or invalid; nothing saved") from exc
+        return rows, hashlib.sha256(content.encode("utf-8")).hexdigest()
+    except (UnicodeError, ValueError, KeyError, csv.Error) as exc:
+        raise HTTPException(422, "Constituent CSV invalid; nothing saved") from exc

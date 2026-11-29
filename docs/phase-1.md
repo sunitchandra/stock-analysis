@@ -15,4 +15,6 @@ Implemented so far: local API and dashboard, versioned trading capital, database
 
 Still needed for Phase 1 acceptance: independently verified security identity and corporate-action adjustments; reliable historical index membership and exchange calendar; confirmed gap reconciliation; intraday ingestion; live WebSocket ingestion and freshness monitoring; scheduled jobs and robust source-health reporting; and portfolio exposure reconciliation. Historical candles are explicitly marked not ready for analysis or backtesting.
 
+The user has deferred the exchange calendar for now. Identity and corporate-action work begins with user-supplied source files; these are comparisons and reported events, not independent verification. NSE's website terms restrict automated collection and simulation use, so automatic NSE index downloads are disabled pending an authorized source. Existing snapshots remain available.
+
 Acceptance requires real-source integration tests, documented setup, migrations, source provenance, data-freshness safeguards, operational failure handling, and a demonstrated sync. No recommendation is allowed merely because this scaffold runs.

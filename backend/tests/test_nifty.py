@@ -6,16 +6,20 @@ from sqlalchemy import create_engine
 from app import main, nifty
 
 
-def test_source_validation(monkeypatch):
+def test_source_validation():
     header = 'Company Name,Industry,Symbol,Series,ISIN Code\n'
     csv_text = header + ''.join(f'Company {i},Industry,SYM{i},EQ,INE{i:09d}\n' for i in range(50))
-    monkeypatch.setattr(nifty.httpx, 'get', lambda url, **kwargs: httpx.Response(200, text=csv_text, request=httpx.Request('GET', url)))
-    rows, digest = nifty.fetch_constituents()
+    rows, digest = nifty.parse_constituents('nifty50', csv_text)
     assert len(rows) == 50 and len(digest) == 64
-    monkeypatch.setattr(nifty.httpx, 'get', lambda url, **kwargs: httpx.Response(200, text='<html>blocked</html>', request=httpx.Request('GET', url)))
+    with pytest.raises(HTTPException) as exc:
+        nifty.parse_constituents('nifty50', '<html>blocked</html>')
+    assert exc.value.status_code == 422
+
+
+def test_automatic_nse_download_is_disabled():
     with pytest.raises(HTTPException) as exc:
         nifty.fetch_constituents()
-    assert exc.value.status_code == 502
+    assert exc.value.status_code == 503
 
 
 def test_snapshot_mapping_and_failed_sync_keeps_previous(tmp_path, monkeypatch):

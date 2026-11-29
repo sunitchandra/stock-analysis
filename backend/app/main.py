@@ -10,7 +10,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import JSON, BigInteger, Column, Date, DateTime, ForeignKey, Integer, MetaData, Numeric, String, Table, UniqueConstraint, create_engine, func, select, text
 from starlette.middleware.sessions import SessionMiddleware
-from app import kite, nifty, historical
+from app import kite, nifty, historical, reference_data, portfolio_summary
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env", override=False)
 
@@ -46,6 +46,10 @@ universe_members = Table("universe_members", metadata, Column("id", Integer, pri
 portfolio_snapshots = Table("portfolio_snapshots", metadata, Column("id", Integer, primary_key=True), Column("retrieved_at", DateTime(timezone=True), nullable=False), Column("source", String(32), nullable=False), Column("holdings", JSON, nullable=False), Column("positions", JSON, nullable=False))
 history_runs = Table("history_runs", metadata, Column("id", Integer, primary_key=True), Column("universe_member_id", Integer, ForeignKey("universe_members.id"), nullable=False), Column("symbol", String(80), nullable=False), Column("isin", String(12), nullable=False), Column("instrument_token", BigInteger, nullable=False), Column("interval", String(16), nullable=False), Column("requested_from", Date, nullable=False), Column("requested_to", Date, nullable=False), Column("source", String(32), nullable=False), Column("adjustment_basis", String(80), nullable=False), Column("status", String(24), nullable=False), Column("error", String(500), nullable=True), Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()), Column("completed_at", DateTime(timezone=True), nullable=True), Column("candle_count", Integer, nullable=False, server_default="0"))
 historical_prices = Table("historical_prices", metadata, Column("id", Integer, primary_key=True), Column("run_id", Integer, ForeignKey("history_runs.id"), nullable=False, index=True), Column("candle_date", Date, nullable=False), Column("source_timestamp", DateTime(timezone=True), nullable=False), Column("open", Numeric(24, 8), nullable=False), Column("high", Numeric(24, 8), nullable=False), Column("low", Numeric(24, 8), nullable=False), Column("close", Numeric(24, 8), nullable=False), Column("volume", BigInteger, nullable=False), UniqueConstraint("run_id", "candle_date"))
+reference_imports = Table("reference_imports", metadata, Column("id", Integer, primary_key=True), Column("kind", String(32), nullable=False), Column("source_url", String(500), nullable=False), Column("sha256", String(64), nullable=False), Column("imported_at", DateTime(timezone=True), nullable=False, server_default=func.now()), Column("row_count", Integer, nullable=False))
+security_reference = Table("security_reference", metadata, Column("id", Integer, primary_key=True), Column("import_id", Integer, ForeignKey("reference_imports.id"), nullable=False, index=True), Column("symbol", String(80), nullable=False), Column("isin", String(12), nullable=False), Column("series", String(20), nullable=False), Column("name", String(255), nullable=False))
+symbol_changes = Table("symbol_changes", metadata, Column("id", Integer, primary_key=True), Column("import_id", Integer, ForeignKey("reference_imports.id"), nullable=False, index=True), Column("old_symbol", String(80), nullable=False), Column("new_symbol", String(80), nullable=False), Column("name", String(255), nullable=False), Column("effective_date", Date, nullable=False))
+corporate_actions = Table("corporate_actions", metadata, Column("id", Integer, primary_key=True), Column("import_id", Integer, ForeignKey("reference_imports.id"), nullable=False, index=True), Column("symbol", String(80), nullable=False), Column("name", String(255), nullable=False), Column("series", String(20), nullable=False), Column("purpose", String(1000), nullable=False), Column("ex_date", Date, nullable=False), Column("record_date", Date, nullable=True))
 app = FastAPI(title="Indian Stock Analysis", version="0.1.0")
 app.add_middleware(SessionMiddleware, secret_key=secret, same_site="strict", https_only=False)
 
@@ -62,6 +66,10 @@ class HistoryRequest(BaseModel):
     symbol: str = Field(min_length=1, max_length=80)
     start_date: date
     end_date: date
+
+
+class ReferenceImport(BaseModel):
+    csv_text: str = Field(min_length=1, max_length=2_000_000)
 
 
 def authenticated(request: Request) -> None:
@@ -145,7 +153,7 @@ def set_capital(payload: Capital) -> dict:
 def latest_portfolio() -> dict:
     with engine.connect() as connection:
         row = connection.execute(select(portfolio_snapshots).order_by(portfolio_snapshots.c.retrieved_at.desc(), portfolio_snapshots.c.id.desc()).limit(1)).mappings().first()
-    return {"snapshot": {"id": row["id"], "retrieved_at": row["retrieved_at"], "holdings": row["holdings"], "positions": row["positions"]} if row else None}
+    return {"snapshot": {"id": row["id"], "retrieved_at": row["retrieved_at"], "holdings": row["holdings"], "positions": row["positions"], "summary": portfolio_summary.summarize(row["holdings"], row["positions"])} if row else None}
 
 
 @app.post("/api/v1/portfolio/refresh", dependencies=[Depends(check_origin), Depends(authenticated)])
@@ -154,7 +162,7 @@ def refresh_portfolio() -> dict:
     with engine.begin() as connection:
         result = connection.execute(portfolio_snapshots.insert().values(retrieved_at=datetime.fromisoformat(snapshot["retrieved_at"]), source="kite", holdings=snapshot["holdings"], positions=snapshot["positions"]))
         snapshot_id = result.inserted_primary_key[0]
-    return {"snapshot": {"id": snapshot_id, **snapshot}}
+    return {"snapshot": {"id": snapshot_id, **snapshot, "summary": portfolio_summary.summarize(snapshot["holdings"], snapshot["positions"])}}
 
 
 @app.post("/api/v1/instruments/sync", dependencies=[Depends(check_origin), Depends(authenticated)])
@@ -224,7 +232,27 @@ def _get_index(index_code: str) -> dict:
         if not snapshot:
             return {"snapshot": None, "members": []}
         rows = connection.execute(select(universe_members.c.symbol, universe_members.c.name, universe_members.c.industry, universe_members.c.isin, universe_members.c.series, instruments.c.instrument_token).select_from(universe_members.outerjoin(instruments, universe_members.c.instrument_id == instruments.c.id)).where(universe_members.c.snapshot_id == snapshot["id"]).order_by(universe_members.c.symbol)).mappings().all()
-    return {"snapshot": {"retrieved_at": snapshot["retrieved_at"], "source_url": snapshot["source_url"], "instrument_snapshot_id": snapshot["instrument_snapshot_id"]}, "members": [dict(row) for row in rows]}
+        reference_id = connection.scalar(select(func.max(reference_imports.c.id)).where(reference_imports.c.kind == "securities"))
+        current_by_isin = {}
+        latest_tokens = {}
+        if reference_id:
+            refs = connection.execute(select(security_reference.c.isin, security_reference.c.symbol).where(security_reference.c.import_id == reference_id, security_reference.c.series == "EQ")).all()
+            for isin, symbol in refs:
+                current_by_isin.setdefault(isin, []).append(symbol)
+            latest_id = connection.scalar(select(func.max(instrument_snapshots.c.id)))
+            latest_tokens = dict(connection.execute(select(instruments.c.symbol, instruments.c.instrument_token).where(instruments.c.snapshot_id == latest_id, instruments.c.exchange == "NSE")).all())
+    members = []
+    for row in rows:
+        item = dict(row)
+        item["identity_status"] = "reference_unavailable"
+        if reference_id:
+            candidates = current_by_isin.get(row["isin"], [])
+            valid = len(candidates) == 1 and candidates[0] == row["symbol"] and latest_tokens.get(row["symbol"]) == row["instrument_token"] and row["instrument_token"] is not None
+            item["identity_status"] = "matched_unverified" if valid else "review_required"
+            if not valid:
+                item["instrument_token"] = None
+        members.append(item)
+    return {"snapshot": {"retrieved_at": snapshot["retrieved_at"], "source_url": snapshot["source_url"], "instrument_snapshot_id": snapshot["instrument_snapshot_id"]}, "members": members}
 
 
 @app.get("/api/v1/universe/indices", dependencies=[Depends(authenticated)])
@@ -250,6 +278,13 @@ def sync_index(index_code: str) -> dict:
     return _sync_index(index_code, *nifty.fetch_constituents(index_code))
 
 
+@app.post("/api/v1/universe/indices/{index_code}/import", dependencies=[Depends(check_origin), Depends(authenticated)])
+def import_index(index_code: str, payload: ReferenceImport) -> dict:
+    if index_code not in nifty.INDICES:
+        raise HTTPException(404, "Unknown index")
+    return _sync_index(index_code, *nifty.parse_constituents(index_code, payload.csv_text))
+
+
 @app.post("/api/v1/history/daily/ingest", dependencies=[Depends(check_origin), Depends(authenticated)])
 def ingest_daily(payload: HistoryRequest) -> dict:
     today_ist = datetime.now(historical.IST).date()
@@ -266,6 +301,13 @@ def ingest_daily(payload: HistoryRequest) -> dict:
         row = connection.execute(select(universe_members.c.id, universe_members.c.symbol, universe_members.c.isin, instruments.c.instrument_token).select_from(universe_members.join(instruments, universe_members.c.instrument_id == instruments.c.id)).where(universe_members.c.snapshot_id == snapshot_id, universe_members.c.symbol == payload.symbol)).mappings().first()
         if not row:
             raise HTTPException(404, "Current NIFTY 50 symbol is unavailable or unmatched")
+        reference_id = connection.scalar(select(func.max(reference_imports.c.id)).where(reference_imports.c.kind == "securities"))
+        if reference_id:
+            current = connection.execute(select(security_reference.c.symbol).where(security_reference.c.import_id == reference_id, security_reference.c.isin == row["isin"], security_reference.c.series == "EQ")).scalars().all()
+            latest_instruments_id = connection.scalar(select(func.max(instrument_snapshots.c.id)))
+            latest_token = connection.scalar(select(instruments.c.instrument_token).where(instruments.c.snapshot_id == latest_instruments_id, instruments.c.exchange == "NSE", instruments.c.symbol == row["symbol"]))
+            if len(current) != 1 or current[0] != row["symbol"] or latest_token != row["instrument_token"]:
+                raise HTTPException(409, "Security mapping differs from the current reference; review and update the index snapshot")
         run_id = connection.execute(history_runs.insert().values(universe_member_id=row["id"], symbol=row["symbol"], isin=row["isin"], instrument_token=row["instrument_token"], interval="day", requested_from=payload.start_date, requested_to=payload.end_date, source="kite", adjustment_basis="provider_adjusted_unverified", status="running")).inserted_primary_key[0]
     try:
         candles = historical.fetch_daily(row["instrument_token"], payload.start_date, payload.end_date)
@@ -295,3 +337,82 @@ def daily_coverage() -> dict:
                 entry["latest_run"] = {"id": run["id"], "status": run["status"], "requested_from": run["requested_from"], "requested_to": run["requested_to"], "first_candle": dates[0] if dates else None, "last_candle": dates[-1] if dates else None, "candle_count": run["candle_count"], "retrieved_at": run["completed_at"], "source": run["source"], "adjustment_basis": run["adjustment_basis"], "candidate_weekday_count": len(candidates), "candidate_weekdays": candidates[:30], "error": run["error"], "analysis_ready": False}
             output.append(entry)
     return {"universe": "current_nifty50", "calendar_status": "unverified", "coverage": output}
+
+
+@app.post("/api/v1/reference/{kind}/import", dependencies=[Depends(check_origin), Depends(authenticated)])
+def import_reference(kind: str, payload: ReferenceImport) -> dict:
+    rows, digest = reference_data.parse_csv(kind, payload.csv_text)
+    table = {"securities": security_reference, "symbol_changes": symbol_changes, "corporate_actions": corporate_actions}[kind]
+    with engine.begin() as connection:
+        import_id = connection.execute(reference_imports.insert().values(kind=kind, source_url=reference_data.SOURCES[kind], sha256=digest, row_count=len(rows))).inserted_primary_key[0]
+        for start in range(0, len(rows), 500):
+            connection.execute(table.insert(), [{**row, "import_id": import_id} for row in rows[start:start + 500]])
+    return {"import_id": import_id, "row_count": len(rows), "source_verified": False}
+
+
+@app.get("/api/v1/reference/status", dependencies=[Depends(authenticated)])
+def reference_status() -> dict:
+    result = {}
+    with engine.connect() as connection:
+        for kind in reference_data.SOURCES:
+            row = connection.execute(select(reference_imports).where(reference_imports.c.kind == kind).order_by(reference_imports.c.id.desc()).limit(1)).mappings().first()
+            result[kind] = {"id": row["id"], "imported_at": row["imported_at"], "row_count": row["row_count"], "sha256": row["sha256"], "source_url": row["source_url"]} if row else None
+    return result
+
+
+@app.get("/api/v1/reference/identity", dependencies=[Depends(authenticated)])
+def identity_report() -> dict:
+    with engine.connect() as connection:
+        current_snapshots = select(func.max(universe_snapshots.c.id)).group_by(universe_snapshots.c.index_code)
+        members = connection.execute(select(universe_members.c.symbol, universe_members.c.isin, universe_members.c.name).where(universe_members.c.snapshot_id.in_(current_snapshots))).mappings().all()
+        import_id = connection.scalar(select(func.max(reference_imports.c.id)).where(reference_imports.c.kind == "securities"))
+        securities = connection.execute(select(security_reference).where(security_reference.c.import_id == import_id, security_reference.c.series == "EQ")).mappings().all() if import_id else []
+        instrument_snapshot_id = connection.scalar(select(func.max(instrument_snapshots.c.id)))
+        kite_rows = connection.execute(select(instruments.c.symbol, instruments.c.instrument_token).where(instruments.c.snapshot_id == instrument_snapshot_id, instruments.c.exchange == "NSE")).all() if instrument_snapshot_id else []
+    by_isin = {}
+    for row in securities:
+        by_isin.setdefault(row["isin"], []).append(row)
+    kite_by_symbol = dict(kite_rows)
+    unique = {}
+    for member in members:
+        entry = unique.setdefault(member["isin"], {"member": member, "symbols": set()})
+        entry["symbols"].add(member["symbol"])
+    report = []
+    for isin, entry in sorted(unique.items(), key=lambda pair: pair[1]["member"]["symbol"]):
+        member = entry["member"]
+        candidates = by_isin.get(isin, [])
+        if not import_id:
+            status, current, token = "reference_unavailable", None, None
+        elif len(candidates) != 1:
+            status, current, token = ("unmatched" if not candidates else "ambiguous"), None, None
+        else:
+            current = candidates[0]["symbol"]
+            token = kite_by_symbol.get(current)
+            status = "index_symbol_conflict" if len(entry["symbols"]) > 1 else ("symbol_changed" if current != member["symbol"] else ("matched" if token else "kite_unmatched"))
+        report.append({"isin": isin, "name": member["name"], "index_symbol": ", ".join(sorted(entry["symbols"])), "nse_symbol": current, "kite_token": token, "status": status})
+    return {"items": report, "reference_import_id": import_id, "instrument_snapshot_id": instrument_snapshot_id, "identity_verified": False}
+
+
+@app.get("/api/v1/reference/{kind}/records", dependencies=[Depends(authenticated)])
+def reference_records(kind: str, search: str = Query(default="", max_length=80), sort: str = "date", direction: str = "desc", offset: int = Query(default=0, ge=0), limit: int = Query(default=25, ge=1, le=100)) -> dict:
+    if kind not in {"symbol_changes", "corporate_actions"} or sort not in {"date", "symbol", "name"} or direction not in {"asc", "desc"}:
+        raise HTTPException(422, "Invalid reference query")
+    table = symbol_changes if kind == "symbol_changes" else corporate_actions
+    date_column = table.c.effective_date if kind == "symbol_changes" else table.c.ex_date
+    symbol_column = table.c.new_symbol if kind == "symbol_changes" else table.c.symbol
+    column = {"date": date_column, "symbol": symbol_column, "name": table.c.name}[sort]
+    with engine.connect() as connection:
+        import_id = connection.scalar(select(func.max(reference_imports.c.id)).where(reference_imports.c.kind == kind))
+        if not import_id:
+            return {"items": [], "total": 0}
+        filters = [table.c.import_id == import_id]
+        if search.strip():
+            term = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            match = symbol_column.ilike(f"%{term}%", escape="\\") | table.c.name.ilike(f"%{term}%", escape="\\")
+            if kind == "symbol_changes":
+                match = match | table.c.old_symbol.ilike(f"%{term}%", escape="\\")
+            filters.append(match)
+        total = connection.scalar(select(func.count()).select_from(table).where(*filters))
+        order = column.asc() if direction == "asc" else column.desc()
+        rows = connection.execute(select(table).where(*filters).order_by(order, table.c.id).offset(offset).limit(limit)).mappings().all()
+    return {"items": [dict(row) for row in rows], "total": total}

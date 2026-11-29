@@ -159,7 +159,7 @@ def fetch_portfolio():
     if not isinstance(holdings, list) or not isinstance(positions, dict) or not isinstance(positions.get("net"), list):
         raise HTTPException(502, "Kite returned an invalid portfolio response")
     # Return broker records separately; no exposure aggregation until reconciliation exists.
-    fields = ("tradingsymbol", "exchange", "isin", "product", "quantity", "t1_quantity", "average_price", "last_price", "pnl")
+    fields = ("tradingsymbol", "exchange", "isin", "product", "quantity", "t1_quantity", "used_quantity", "average_price", "last_price", "close_price", "pnl", "discrepancy", "mtf")
     def clean(row):
         return {field: row.get(field) for field in fields}
     return {
