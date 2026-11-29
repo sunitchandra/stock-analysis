@@ -1,0 +1,35 @@
+# Local configuration and secrets; keep the example template.
+.env
+.env.*
+!.env.example
+
+# Python environments and generated files.
+.venv/
+venv/
+.stock-analysis/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Frontend dependencies and build artifacts.
+node_modules/
+dist/
+*.tsbuildinfo
+.vite/
+
+# Local runtime data and logs.
+*.log
+*.sqlite
+*.sqlite3
+*.db
+
+# Editor and operating-system files.
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
