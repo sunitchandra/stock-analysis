@@ -2,6 +2,15 @@ import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 
+type PortfolioRow = { tradingsymbol: string; exchange: string; quantity: number | null; average_price: number | null; last_price: number | null; pnl: number | null; t1_quantity: number | null };
+function PortfolioTable({ title, rows }: { title: string; rows: PortfolioRow[] }) {
+  const [sort, setSort] = useState<keyof PortfolioRow>('tradingsymbol');
+  const [ascending, setAscending] = useState(true);
+  const columns: [keyof PortfolioRow, string][] = [['tradingsymbol', 'Symbol'], ['exchange', 'Exchange'], ['quantity', 'Quantity'], ['t1_quantity', 'T1 quantity'], ['average_price', 'Average ₹'], ['last_price', 'Last ₹'], ['pnl', 'P&L ₹']];
+  const sorted = [...rows].sort((a, b) => { const x = a[sort], y = b[sort]; if (x == null) return y == null ? 0 : 1; if (y == null) return -1; return (typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y))) * (ascending ? 1 : -1); });
+  return <section className="card"><h2>{title}</h2>{rows.length === 0 ? <p>No records returned.</p> : <div className="table-wrap"><table><thead><tr>{columns.map(([key, label]) => <th key={key} aria-sort={sort === key ? (ascending ? 'ascending' : 'descending') : 'none'}><button className="sort-button" onClick={() => { if (sort === key) setAscending(!ascending); else { setSort(key); setAscending(true); } }}>{label} {sort === key ? (ascending ? '↑' : '↓') : '↕'}</button></th>)}</tr></thead><tbody>{sorted.map((row, index) => <tr key={`${row.exchange}-${row.tradingsymbol}-${index}`}>{columns.map(([key]) => <td key={key}>{row[key] ?? '—'}</td>)}</tr>)}</tbody></table></div>}</section>;
+}
+
 function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem('theme') === 'dark' ? 'dark' : 'light');
   const [password, setPassword] = useState('');
@@ -11,6 +20,16 @@ function App() {
   const [capital, setCapital] = useState('');
   const [capitalMessage, setCapitalMessage] = useState('');
   const [kiteStatus, setKiteStatus] = useState('Checking connection…');
+  const [portfolio, setPortfolio] = useState<{ holdings: PortfolioRow[]; positions: PortfolioRow[]; retrieved_at: string } | null>(null);
+  const [portfolioMessage, setPortfolioMessage] = useState('');
+  async function loadPortfolio() {
+    setPortfolioMessage('Loading portfolio…');
+    try {
+      const response = await fetch('/api/v1/integrations/kite/portfolio');
+      if (!response.ok) throw new Error(response.status === 401 ? 'Kite session is missing or expired. Reconnect Kite.' : 'Portfolio data is unavailable. Try again later.');
+      setPortfolio(await response.json()); setPortfolioMessage('');
+    } catch (error) { setPortfolio(null); setPortfolioMessage(error instanceof Error ? error.message : 'Portfolio data is unavailable.'); }
+  }
   async function refreshKite() {
     try {
       const response = await fetch('/api/v1/integrations/kite/status');
@@ -37,13 +56,13 @@ function App() {
       const response = await fetch('/api/v1/integrations/kite/connect', { method: 'POST' });
       if (!response.ok) throw new Error();
       const data = await response.json(); window.location.assign(data.login_url);
-    } catch { setKiteStatus('Could not start Kite login. Check credentials and backend.'); }
+    } catch { setKiteStatus('Could not start Kite login. Check the Kite credentials and encryption key in .env, then restart the backend.'); }
   }
   async function disconnectKite() {
     try {
       const response = await fetch('/api/v1/integrations/kite/disconnect', { method: 'POST' });
       if (!response.ok) throw new Error();
-      await refreshKite();
+      setPortfolio(null); await refreshKite();
     } catch { setKiteStatus('Could not clear local session.'); }
   }
   useEffect(() => {
@@ -74,7 +93,7 @@ function App() {
   }
   function toggleTheme() { const next = theme === 'light' ? 'dark' : 'light'; setTheme(next); localStorage.setItem('theme', next); }
   return <main data-theme={theme}><header><div><p className="eyebrow">PERSONAL RESEARCH WORKSPACE</p><h1>Indian Stock Analysis</h1></div><button className="theme-toggle" onClick={toggleTheme} aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`} title={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`}><span aria-hidden="true">{theme === 'light' ? '☾' : '☀'}</span></button></header>
-    {!signedIn ? <section className="card login"><h2>Sign in</h2><p>Enter the local application password configured in your environment.</p><form onSubmit={login}><label htmlFor="password">Password</label><input id="password" type="password" value={password} onChange={event => setPassword(event.target.value)} required /><button type="submit">Sign in</button></form>{message && <p role="alert">{message}</p>}</section> : <><section className="notice"><strong>Foundation in development</strong><p>Market data, portfolio analysis and recommendations are not connected yet. No orders can be placed.</p></section><div className="grid"><section className="card"><h2>Market overview</h2><p>Market data unavailable</p></section><section className="card"><h2>Zerodha connection</h2><p role="status">{kiteStatus}</p><button onClick={connectKite}>Connect Kite</button> <button onClick={disconnectKite}>Clear local session</button><p>Holdings and market data are not yet synchronized.</p></section><section className="card"><h2>Trading capital</h2><p>Set the amount available for trading in rupees.</p><form onSubmit={saveCapital}><label htmlFor="capital">Amount (₹)</label><input id="capital" type="number" min="0.01" step="0.01" value={capital} onChange={event => setCapital(event.target.value)} required /><button type="submit">Save capital</button></form>{capitalMessage && <p role="status">{capitalMessage}</p>}</section><section className="card"><h2>Research and backtesting</h2><p>Historical data and analysis are not available yet.</p></section></div></>}
+    {!signedIn ? <section className="card login"><h2>Sign in</h2><p>Enter the local application password configured in your environment.</p><form onSubmit={login}><label htmlFor="password">Password</label><input id="password" type="password" value={password} onChange={event => setPassword(event.target.value)} required /><button type="submit">Sign in</button></form>{message && <p role="alert">{message}</p>}</section> : <><section className="notice"><strong>Foundation in development</strong><p>Portfolio data is read-only. Market analysis and recommendations are not yet available. No orders can be placed.</p></section><div className="grid"><section className="card"><h2>Market overview</h2><p>Market data unavailable</p></section><section className="card"><h2>Zerodha connection</h2><p role="status">{kiteStatus}</p><button onClick={connectKite}>Connect Kite</button> <button onClick={disconnectKite}>Clear local session</button><p><button onClick={loadPortfolio}>Load portfolio</button></p><p role="status">{portfolioMessage}</p></section><section className="card"><h2>Trading capital</h2><p>Set the amount available for trading in rupees.</p><form onSubmit={saveCapital}><label htmlFor="capital">Amount (₹)</label><input id="capital" type="number" min="0.01" step="0.01" value={capital} onChange={event => setCapital(event.target.value)} required /><button type="submit">Save capital</button></form>{capitalMessage && <p role="status">{capitalMessage}</p>}</section><section className="card"><h2>Research and backtesting</h2><p>Historical data and analysis are not available yet.</p></section></div>{portfolio && <><p>Broker snapshot retrieved {new Date(portfolio.retrieved_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST. Prices may be delayed or stale. Holdings and positions can overlap and are not aggregated.</p><PortfolioTable title="Holdings" rows={portfolio.holdings}/><PortfolioTable title="Cash equity positions (net)" rows={portfolio.positions}/></>}</>}
   </main>;
 }
 createRoot(document.getElementById('root')!).render(<App />);

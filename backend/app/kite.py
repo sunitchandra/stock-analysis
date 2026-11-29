@@ -1,17 +1,75 @@
-"""Local Kite session: short-lived login state and access token stay in memory."""
+"""Local Kite session with encrypted token persistence."""
 import hashlib
+import json
 import os
 import secrets
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import urlencode
 
 import httpx
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 router = APIRouter(prefix="/api/v1/integrations/kite")
 _pending: dict[str, float] = {}
 _access_token: str | None = None
+
+
+def _session_path() -> Path:
+    return Path(os.getenv("KITE_SESSION_FILE", str(Path(__file__).resolve().parents[1] / "data" / "kite-session.enc")))
+
+
+def _cipher() -> Fernet:
+    try:
+        return Fernet(os.getenv("KITE_TOKEN_ENCRYPTION_KEY", "").encode())
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(503, "Configure a valid KITE_TOKEN_ENCRYPTION_KEY") from exc
+
+
+def _save_token(token: str) -> None:
+    cipher = _cipher()
+    path = _session_path()
+    data = json.dumps({"token": token, "api_key_hash": hashlib.sha256(os.getenv("KITE_API_KEY", "").encode()).hexdigest()}).encode()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_bytes(cipher.encrypt(data))
+        os.replace(temporary, path)
+    except OSError as exc:
+        raise HTTPException(500, "Could not securely save the Kite session") from exc
+
+
+def _load_token() -> str | None:
+    path = _session_path()
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(_cipher().decrypt(path.read_bytes()))
+        if data.get("api_key_hash") != hashlib.sha256(os.getenv("KITE_API_KEY", "").encode()).hexdigest():
+            return None
+        token = data.get("token")
+        return token if isinstance(token, str) and token else None
+    except (InvalidToken, ValueError, TypeError, OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(503, "Could not decrypt the saved Kite session; check the encryption key") from exc
+
+
+def _clear_token() -> None:
+    global _access_token
+    _access_token = None
+    try:
+        _session_path().unlink(missing_ok=True)
+    except OSError as exc:
+        raise HTTPException(500, "Could not clear the saved Kite session") from exc
+
+
+def _current_token() -> str | None:
+    global _access_token
+    if not _access_token:
+        _access_token = _load_token()
+    return _access_token
 
 
 class Callback(BaseModel):
@@ -22,7 +80,7 @@ class Callback(BaseModel):
 @router.get("/status")
 def status():
     configured = bool(os.getenv("KITE_API_KEY") and os.getenv("KITE_API_SECRET"))
-    return {"configured": configured, "session": "connected_unverified" if _access_token else "disconnected"}
+    return {"configured": configured, "session": "connected_unverified" if _current_token() else "disconnected"}
 
 
 @router.post("/connect")
@@ -30,6 +88,7 @@ def connect():
     key = os.getenv("KITE_API_KEY", "")
     if not key or not os.getenv("KITE_API_SECRET"):
         raise HTTPException(503, "Kite credentials are not configured")
+    _cipher()
     _pending.clear()
     state = secrets.token_urlsafe(32)
     _pending[state] = time.monotonic() + 300
@@ -54,6 +113,7 @@ def callback(payload: Callback):
             raise ValueError("Invalid broker response")
     except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(502, "Kite session exchange failed; retry login") from exc
+    _save_token(token)
     _access_token = token
     return {"session": "connected_unverified"}
 
@@ -61,6 +121,42 @@ def callback(payload: Callback):
 @router.post("/disconnect")
 def disconnect():
     global _access_token
-    _access_token = None
+    _clear_token()
     _pending.clear()
     return {"session": "disconnected"}
+
+
+def _get_broker_data(path: str):
+    global _access_token
+    token = _current_token()
+    if not token:
+        raise HTTPException(401, "Connect Kite before loading portfolio data")
+    try:
+        response = httpx.get(f"https://api.kite.trade{path}", headers={"X-Kite-Version": "3", "Authorization": f"token {os.getenv('KITE_API_KEY', '')}:{token}"}, timeout=10.0)
+        if response.status_code == 403:
+            _clear_token()
+            raise HTTPException(401, "Kite session expired; reconnect")
+        response.raise_for_status()
+        body = response.json()
+        if body.get("status") != "success" or "data" not in body:
+            raise ValueError("Invalid broker response")
+        return body["data"]
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(502, "Kite data unavailable; retry later") from exc
+
+
+@router.get("/portfolio")
+def portfolio():
+    holdings = _get_broker_data("/portfolio/holdings")
+    positions = _get_broker_data("/portfolio/positions")
+    if not isinstance(holdings, list) or not isinstance(positions, dict) or not isinstance(positions.get("net"), list):
+        raise HTTPException(502, "Kite returned an invalid portfolio response")
+    # Return broker records separately; no exposure aggregation until reconciliation exists.
+    fields = ("tradingsymbol", "exchange", "isin", "product", "quantity", "t1_quantity", "average_price", "last_price", "pnl")
+    def clean(row):
+        return {field: row.get(field) for field in fields}
+    return {
+        "holdings": [clean(row) for row in holdings if isinstance(row, dict) and row.get("exchange") in {"NSE", "BSE"}],
+        "positions": [clean(row) for row in positions["net"] if isinstance(row, dict) and row.get("exchange") in {"NSE", "BSE"} and row.get("product") == "CNC"],
+        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+    }

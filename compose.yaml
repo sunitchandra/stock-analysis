@@ -20,6 +20,10 @@ services:
       SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET in .env}
       KITE_API_KEY: ${KITE_API_KEY:-}
       KITE_API_SECRET: ${KITE_API_SECRET:-}
+      KITE_TOKEN_ENCRYPTION_KEY: ${KITE_TOKEN_ENCRYPTION_KEY:-}
+      KITE_SESSION_FILE: /data/kite-session.enc
+    volumes:
+      - kite_session:/data
     depends_on:
       db:
         condition: service_healthy
@@ -37,3 +41,4 @@ services:
       - api
 volumes:
   postgres_data:
+  kite_session:
