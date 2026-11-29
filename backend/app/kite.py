@@ -26,6 +26,15 @@ _quote_lock = threading.Lock()
 _last_quote_request = 0.0
 
 
+def nse_listing_symbol(symbol: str, series: str) -> str | None:
+    """Known Kite conventions only; other series need explicit reconciliation."""
+    if series == "EQ":
+        return symbol
+    if series == "BE":
+        return f"{symbol}-BE"
+    return None
+
+
 def _session_path() -> Path:
     return Path(os.getenv("KITE_SESSION_FILE", str(Path(__file__).resolve().parents[1] / "data" / "kite-session.enc")))
 

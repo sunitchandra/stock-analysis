@@ -236,21 +236,29 @@ def _get_index(index_code: str) -> dict:
         current_by_isin = {}
         latest_tokens = {}
         if reference_id:
-            refs = connection.execute(select(security_reference.c.isin, security_reference.c.symbol).where(security_reference.c.import_id == reference_id, security_reference.c.series == "EQ")).all()
-            for isin, symbol in refs:
-                current_by_isin.setdefault(isin, []).append(symbol)
+            refs = connection.execute(select(security_reference.c.isin, security_reference.c.symbol, security_reference.c.series).where(security_reference.c.import_id == reference_id)).all()
+            for isin, symbol, series in refs:
+                current_by_isin.setdefault(isin, []).append((symbol, series))
             latest_id = connection.scalar(select(func.max(instrument_snapshots.c.id)))
             latest_tokens = dict(connection.execute(select(instruments.c.symbol, instruments.c.instrument_token).where(instruments.c.snapshot_id == latest_id, instruments.c.exchange == "NSE")).all())
     members = []
     for row in rows:
         item = dict(row)
+        item["kite_symbol"] = row["symbol"] if row["series"] == "EQ" and row["instrument_token"] is not None else None
         item["identity_status"] = "reference_unavailable"
         if reference_id:
             candidates = current_by_isin.get(row["isin"], [])
-            valid = len(candidates) == 1 and candidates[0] == row["symbol"] and latest_tokens.get(row["symbol"]) == row["instrument_token"] and row["instrument_token"] is not None
-            item["identity_status"] = "matched_unverified" if valid else "review_required"
-            if not valid:
+            kite_symbol = kite.nse_listing_symbol(row["symbol"], row["series"])
+            token = latest_tokens.get(kite_symbol) if kite_symbol else None
+            reference_matches = len(candidates) == 1 and candidates[0] == (row["symbol"], row["series"])
+            valid = reference_matches and token is not None and (row["series"] == "BE" or token == row["instrument_token"])
+            item["identity_status"] = ("trade_for_trade_review" if row["series"] == "BE" else "matched_unverified") if valid else "review_required"
+            if valid:
+                item["kite_symbol"] = kite_symbol
+                item["instrument_token"] = token
+            else:
                 item["instrument_token"] = None
+                item["kite_symbol"] = None
         members.append(item)
     return {"snapshot": {"retrieved_at": snapshot["retrieved_at"], "source_url": snapshot["source_url"], "instrument_snapshot_id": snapshot["instrument_snapshot_id"]}, "members": members}
 
@@ -364,9 +372,9 @@ def reference_status() -> dict:
 def identity_report() -> dict:
     with engine.connect() as connection:
         current_snapshots = select(func.max(universe_snapshots.c.id)).group_by(universe_snapshots.c.index_code)
-        members = connection.execute(select(universe_members.c.symbol, universe_members.c.isin, universe_members.c.name).where(universe_members.c.snapshot_id.in_(current_snapshots))).mappings().all()
+        members = connection.execute(select(universe_members.c.symbol, universe_members.c.isin, universe_members.c.name, universe_members.c.series).where(universe_members.c.snapshot_id.in_(current_snapshots))).mappings().all()
         import_id = connection.scalar(select(func.max(reference_imports.c.id)).where(reference_imports.c.kind == "securities"))
-        securities = connection.execute(select(security_reference).where(security_reference.c.import_id == import_id, security_reference.c.series == "EQ")).mappings().all() if import_id else []
+        securities = connection.execute(select(security_reference).where(security_reference.c.import_id == import_id)).mappings().all() if import_id else []
         instrument_snapshot_id = connection.scalar(select(func.max(instrument_snapshots.c.id)))
         kite_rows = connection.execute(select(instruments.c.symbol, instruments.c.instrument_token).where(instruments.c.snapshot_id == instrument_snapshot_id, instruments.c.exchange == "NSE")).all() if instrument_snapshot_id else []
     by_isin = {}
@@ -375,21 +383,33 @@ def identity_report() -> dict:
     kite_by_symbol = dict(kite_rows)
     unique = {}
     for member in members:
-        entry = unique.setdefault(member["isin"], {"member": member, "symbols": set()})
+        entry = unique.setdefault(member["isin"], {"member": member, "symbols": set(), "series": set()})
         entry["symbols"].add(member["symbol"])
+        entry["series"].add(member["series"])
     report = []
     for isin, entry in sorted(unique.items(), key=lambda pair: pair[1]["member"]["symbol"]):
         member = entry["member"]
         candidates = by_isin.get(isin, [])
-        if not import_id:
-            status, current, token = "reference_unavailable", None, None
+        if entry["series"] == {"RR"}:
+            status, current, current_series, token = "reit_out_of_scope_unverified", None, None, None
+        elif not import_id:
+            status, current, current_series, token = "reference_unavailable", None, None, None
         elif len(candidates) != 1:
-            status, current, token = ("unmatched" if not candidates else "ambiguous"), None, None
+            status, current, current_series, token = ("unmatched" if not candidates else "ambiguous"), None, None, None
         else:
             current = candidates[0]["symbol"]
-            token = kite_by_symbol.get(current)
-            status = "index_symbol_conflict" if len(entry["symbols"]) > 1 else ("symbol_changed" if current != member["symbol"] else ("matched" if token else "kite_unmatched"))
-        report.append({"isin": isin, "name": member["name"], "index_symbol": ", ".join(sorted(entry["symbols"])), "nse_symbol": current, "kite_token": token, "status": status})
+            current_series = candidates[0]["series"]
+            kite_symbol = kite.nse_listing_symbol(current, current_series)
+            token = kite_by_symbol.get(kite_symbol) if kite_symbol else None
+            if len(entry["symbols"]) > 1 or len(entry["series"]) > 1:
+                status = "index_identity_conflict"
+            elif current != member["symbol"]:
+                status = "symbol_changed"
+            elif current_series != member["series"]:
+                status = "series_changed"
+            else:
+                status = ("trade_for_trade_review" if current_series == "BE" else "matched") if token else "kite_unmatched"
+        report.append({"isin": isin, "name": member["name"], "index_symbol": ", ".join(sorted(entry["symbols"])), "index_series": ", ".join(sorted(entry["series"])), "nse_symbol": current, "nse_series": current_series, "kite_symbol": kite.nse_listing_symbol(current, current_series) if current and current_series else None, "kite_token": token, "status": status})
     return {"items": report, "reference_import_id": import_id, "instrument_snapshot_id": instrument_snapshot_id, "identity_verified": False}
 
 
@@ -417,7 +437,7 @@ def reference_records(kind: str, search: str = Query(default="", max_length=80),
         rows = connection.execute(select(table).where(*filters).order_by(order, table.c.id).offset(offset).limit(limit)).mappings().all()
     items = [dict(row) for row in rows]
     if kind == "corporate_actions":
-        # Source rows contain no ISIN: compare current EQ symbols only and never
+        # Source rows contain no ISIN: compare current symbol and series only and never
         # infer historical identity or apply adjustments from a text description.
         identities = identity_report()["items"]
         by_symbol = {}
@@ -427,7 +447,7 @@ def reference_records(kind: str, search: str = Query(default="", max_length=80),
                 by_symbol.setdefault(symbol, []).append(item)
         with engine.connect() as connection:
             for item in items:
-                matches = by_symbol.get(item["symbol"], []) if item["series"] == "EQ" else []
+                matches = [candidate for candidate in by_symbol.get(item["symbol"], []) if candidate["nse_series"] == item["series"]]
                 item["possible_category"] = action_review.possible_category(item["purpose"])
                 item["identity_match"] = "current_symbol_candidate" if len(matches) == 1 else ("ambiguous" if len(matches) > 1 else "not_matched")
                 item["candidate_isin"] = matches[0]["isin"] if len(matches) == 1 else None

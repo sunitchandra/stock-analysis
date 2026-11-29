@@ -49,3 +49,49 @@ def test_import_and_cross_reference(tmp_path, monkeypatch):
     assert client.post('/api/v1/reference/symbol_changes/import', headers={'origin':'http://localhost:5173'}, json={'csv_text':changes}).status_code == 200
     assert client.get('/api/v1/reference/symbol_changes/records', params={'search':'OLD'}).json()['total'] == 1
     engine.dispose()
+
+
+def test_non_eq_series_requires_review(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{(tmp_path / 'series.db').as_posix()}")
+    main.metadata.create_all(engine)
+    monkeypatch.setattr(main, 'engine', engine)
+    with engine.begin() as conn:
+        snap = conn.execute(main.instrument_snapshots.insert().values(source='kite', record_count=1)).inserted_primary_key[0]
+        instrument = conn.execute(main.instruments.insert().values(snapshot_id=snap, exchange='NSE', symbol='ABC', name='Example', instrument_token=123, exchange_token='1', tick_size='0.05', lot_size=1)).inserted_primary_key[0]
+        universe = conn.execute(main.universe_snapshots.insert().values(index_code='nifty50', source_url='https://example.com', content_sha256='a'*64)).inserted_primary_key[0]
+        conn.execute(main.universe_members.insert().values(snapshot_id=universe, symbol='ABC', isin='INE000000001', name='Example', industry='Industry', series='EQ', instrument_id=instrument))
+    client = TestClient(main.app)
+    headers = {'origin':'http://localhost:5173'}
+    csv_text = 'SYMBOL,NAME OF COMPANY,SERIES,ISIN NUMBER\nABC,Example,BE,INE000000001\n'
+    assert client.post('/api/v1/reference/securities/import', headers=headers, json={'csv_text':csv_text}).status_code == 200
+    item = client.get('/api/v1/reference/identity').json()['items'][0]
+    assert item['status'] == 'series_changed' and item['nse_series'] == 'BE' and item['index_series'] == 'EQ'
+    member = client.get('/api/v1/universe/nifty50').json()['members'][0]
+    assert member['identity_status'] == 'review_required' and member['instrument_token'] is None
+    assert client.post('/api/v1/history/daily/ingest', headers=headers, json={'symbol':'ABC','start_date':'2024-01-01','end_date':'2024-01-03'}).status_code == 409
+    actions = 'SYMBOL,COMPANY NAME,SERIES,PURPOSE,EX-DATE,RECORD DATE\nABC,Example,BE,Dividend,01-Jun-2024,-\n'
+    assert client.post('/api/v1/reference/corporate_actions/import', headers=headers, json={'csv_text':actions}).status_code == 200
+    action = client.get('/api/v1/reference/corporate_actions/records').json()['items'][0]
+    assert action['identity_match'] == 'current_symbol_candidate' and action['review_status'] == 'unverified'
+    engine.dispose()
+
+
+def test_be_series_kite_suffix_is_provisional_and_flagged(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{(tmp_path / 'be.db').as_posix()}")
+    main.metadata.create_all(engine)
+    monkeypatch.setattr(main, 'engine', engine)
+    with engine.begin() as conn:
+        snap = conn.execute(main.instrument_snapshots.insert().values(source='kite', record_count=1)).inserted_primary_key[0]
+        conn.execute(main.instruments.insert().values(snapshot_id=snap, exchange='NSE', symbol='ABC-BE', name='Example', instrument_token=123, exchange_token='1', tick_size='0.05', lot_size=1))
+        universe = conn.execute(main.universe_snapshots.insert().values(index_code='nifty50', source_url='https://example.com', content_sha256='a'*64)).inserted_primary_key[0]
+        conn.execute(main.universe_members.insert().values(snapshot_id=universe, symbol='ABC', isin='INE000000001', name='Example', industry='Industry', series='BE'))
+    client = TestClient(main.app)
+    headers = {'origin':'http://localhost:5173'}
+    csv_text = 'SYMBOL,NAME OF COMPANY,SERIES,ISIN NUMBER\nABC,Example,BE,INE000000001\n'
+    assert client.post('/api/v1/reference/securities/import', headers=headers, json={'csv_text':csv_text}).status_code == 200
+    item = client.get('/api/v1/reference/identity').json()['items'][0]
+    assert item['status'] == 'trade_for_trade_review' and item['kite_symbol'] == 'ABC-BE' and item['kite_token'] == 123
+    member = client.get('/api/v1/universe/nifty50').json()['members'][0]
+    assert member['identity_status'] == 'trade_for_trade_review' and member['kite_symbol'] == 'ABC-BE' and member['instrument_token'] == 123
+    assert client.post('/api/v1/history/daily/ingest', headers=headers, json={'symbol':'ABC','start_date':'2024-01-01','end_date':'2024-01-03'}).status_code == 404
+    engine.dispose()
