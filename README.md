@@ -44,3 +44,12 @@ Run `python -m pytest backend/tests` from the repository root after installing b
 ## Roadmap and acceptance
 
 See [Phase 1 plan](docs/phase-1.md). Five to ten years is the desired historical research and backtest window, subject to reliable point-in-time data. Two years of paper trading is the agreed validation period. No profitability is assumed.
+
+## Connect Kite
+
+1. In your Kite Connect developer account, configure the app's redirect URL as `http://localhost:5173/kite/callback` (if your Kite app permits this local redirect).
+2. Add `KITE_API_KEY` and `KITE_API_SECRET` to the project-root `.env` file. Never share these values or commit `.env`.
+3. Restart the backend and frontend, open `http://localhost:5173`, and select **Connect Kite**. Complete the Zerodha login in the browser.
+4. After redirection, the card should report that a session was established. The token is held in backend process memory, is lost when the backend restarts, and is not written to the database or frontend. The local clear button only clears this application's copy; it does not revoke the broker session.
+
+This is an initial login integration: session validity, holdings and market data are not yet checked. The one-time request token passes through the local browser redirect and is removed from the address bar immediately. Use only on a trusted local machine while application sign-in is disabled. The login flow follows [Kite Connect's documentation](https://kite.trade/docs/connect/v3/user/).

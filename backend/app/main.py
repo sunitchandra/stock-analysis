@@ -9,6 +9,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import Column, DateTime, Integer, MetaData, Numeric, Table, create_engine, func, select, text
 from starlette.middleware.sessions import SessionMiddleware
+from app import kite
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env", override=False)
 
@@ -51,6 +52,18 @@ def check_origin(request: Request) -> None:
     # must explicitly provide the same Origin header.
     if request.headers.get("origin") not in {"http://localhost:5173", "http://127.0.0.1:5173"}:
         raise HTTPException(status_code=403, detail="Invalid origin")
+
+
+app.include_router(kite.router, dependencies=[Depends(authenticated)])
+
+
+@app.middleware("http")
+async def protect_kite_mutations(request: Request, call_next):
+    if request.url.path.startswith("/api/v1/integrations/kite/") and request.method != "GET":
+        if request.headers.get("origin") not in {"http://localhost:5173", "http://127.0.0.1:5173"}:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=403, content={"detail": "Invalid origin"})
+    return await call_next(request)
 
 
 @app.get("/health/live")
