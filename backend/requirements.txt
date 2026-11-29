@@ -10,3 +10,5 @@ python-dotenv>=1.0,<2
 alembic>=1.13,<2
 cryptography>=42,<47
 tzdata>=2024.1
+pandas>=2.2,<3
+numpy>=1.26,<3
