@@ -60,3 +60,14 @@ def test_expired_broker_session_is_cleared(monkeypatch):
     monkeypatch.setattr(kite.httpx, "get", lambda url, **kwargs: httpx.Response(403, request=httpx.Request("GET", url)))
     assert TestClient(app).get("/api/v1/integrations/kite/portfolio").status_code == 401
     assert kite._access_token is None
+
+
+def test_instrument_dump_validation(monkeypatch):
+    monkeypatch.setattr(kite, "_access_token", "private")
+    csv_data = "instrument_token,exchange_token,tradingsymbol,name,instrument_type,segment,exchange,tick_size,lot_size\n1,1,ABC,Alpha,EQ,NSE,NSE,0.05,1\n2,2,ABC,Alpha,EQ,BSE,BSE,0.05,1\n3,3,FUT,Future,FUT,NFO-FUT,NFO,0.05,1\n"
+    monkeypatch.setattr(kite.httpx, "get", lambda url, **kwargs: httpx.Response(200, text=csv_data, request=httpx.Request("GET", url)))
+    assert len(kite.fetch_equity_instruments()) == 2
+    monkeypatch.setattr(kite.httpx, "get", lambda url, **kwargs: httpx.Response(200, text="invalid,data\n1,2", request=httpx.Request("GET", url)))
+    with pytest.raises(Exception) as error:
+        kite.fetch_equity_instruments()
+    assert error.value.status_code == 502

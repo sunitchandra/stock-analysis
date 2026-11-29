@@ -48,3 +48,20 @@ def test_capital_requires_auth_and_records_versions(tmp_path, monkeypatch):
     with engine.connect() as connection:
         assert connection.scalar(select(func.count()).select_from(main.settings_versions)) == 2
     engine.dispose()
+
+
+def test_listings_use_latest_snapshot_and_filter_sort(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{(tmp_path / 'instruments.db').as_posix()}")
+    main.metadata.create_all(engine)
+    monkeypatch.setattr(main, "engine", engine)
+    with engine.begin() as connection:
+        old = connection.execute(main.instrument_snapshots.insert().values(source="kite", record_count=1)).inserted_primary_key[0]
+        current = connection.execute(main.instrument_snapshots.insert().values(source="kite", record_count=2)).inserted_primary_key[0]
+        base = {"name": "Alpha", "exchange_token": "1", "instrument_token": 1, "tick_size": "0.05", "lot_size": 1}
+        connection.execute(main.instruments.insert(), [{**base, "snapshot_id": old, "symbol": "OLD", "exchange": "NSE"}, {**base, "snapshot_id": current, "symbol": "ABC", "exchange": "NSE"}, {**base, "snapshot_id": current, "symbol": "XYZ", "exchange": "BSE"}])
+    client = TestClient(app)
+    result = client.get("/api/v1/instruments", params={"exchange": "NSE", "search": "alp", "limit": 1}).json()
+    assert result["total"] == 1 and result["items"][0]["symbol"] == "ABC"
+    assert client.get("/api/v1/instruments", params={"sort": "symbol", "direction": "desc", "limit": 1}).json()["items"][0]["symbol"] == "XYZ"
+    assert client.get("/api/v1/instruments", params={"sort": "invalid"}).status_code == 422
+    engine.dispose()

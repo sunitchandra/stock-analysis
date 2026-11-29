@@ -3,6 +3,31 @@ import { createRoot } from 'react-dom/client';
 import './style.css';
 
 type PortfolioRow = { tradingsymbol: string; exchange: string; quantity: number | null; average_price: number | null; last_price: number | null; pnl: number | null; t1_quantity: number | null };
+type InstrumentRow = { symbol: string; name: string; exchange: string; instrument_token: number; tick_size: string; lot_size: number };
+function InstrumentListings() {
+  const [input, setInput] = useState('');
+  const [search, setSearch] = useState('');
+  const [exchange, setExchange] = useState('');
+  const [sort, setSort] = useState<keyof InstrumentRow>('symbol');
+  const [direction, setDirection] = useState<'asc' | 'desc'>('asc');
+  const [offset, setOffset] = useState(0);
+  const [data, setData] = useState<{ items: InstrumentRow[]; total: number; snapshot_id: number | null } | null>(null);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+  const limit = 25;
+  useEffect(() => {
+    const controller = new AbortController();
+    const query = new URLSearchParams({ search, exchange, sort, direction, offset: String(offset), limit: String(limit) });
+    setLoading(true); setError(''); setData(null);
+    fetch(`/api/v1/instruments?${query}`, { signal: controller.signal }).then(async response => {
+      if (!response.ok) throw new Error('Could not load listings. Check the backend and database.');
+      return response.json();
+    }).then(result => { setData(result); setLoading(false); }).catch(err => { if (err.name !== 'AbortError') { setError(err.message); setLoading(false); } });
+    return () => controller.abort();
+  }, [search, exchange, sort, direction, offset]);
+  const columns: [keyof InstrumentRow, string][] = [['symbol', 'Symbol'], ['name', 'Name'], ['exchange', 'Exchange'], ['instrument_token', 'Instrument token'], ['tick_size', 'Tick size'], ['lot_size', 'Lot size']];
+  return <section className="card"><h2>Instrument listings</h2><p>Kite EQ listings from the latest saved snapshot. Stock eligibility and index membership are not yet verified.</p><form className="instrument-filters" onSubmit={event => { event.preventDefault(); setOffset(0); setSearch(input); }}><label htmlFor="instrument-search">Search symbol or name</label><input id="instrument-search" value={input} onChange={event => setInput(event.target.value)} /><button type="submit">Search</button><label htmlFor="instrument-exchange">Exchange</label><select id="instrument-exchange" value={exchange} onChange={event => { setOffset(0); setExchange(event.target.value); }}><option value="">All exchanges</option><option value="NSE">NSE</option><option value="BSE">BSE</option></select></form>{loading && <p role="status">Loading listings…</p>}{error && <p role="alert">{error}</p>}{data && <>{data.snapshot_id === null ? <p>Sync instruments to create a snapshot.</p> : data.total === 0 ? <p>No matching listings.</p> : <><div className="table-wrap"><table><thead><tr>{columns.map(([key, label]) => <th key={key} aria-sort={sort === key ? (direction === 'asc' ? 'ascending' : 'descending') : 'none'}><button className="sort-button" onClick={() => { setOffset(0); if (sort === key) setDirection(direction === 'asc' ? 'desc' : 'asc'); else { setSort(key); setDirection('asc'); } }}>{label} {sort === key ? (direction === 'asc' ? '↑' : '↓') : '↕'}</button></th>)}</tr></thead><tbody>{data.items.map(row => <tr key={`${row.exchange}-${row.symbol}`}>{columns.map(([key]) => <td key={key}>{row[key]}</td>)}</tr>)}</tbody></table></div><p>Showing {offset + 1}–{offset + data.items.length} of {data.total} listings.</p><div className="pagination"><button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - limit))}>Previous</button><button disabled={offset + limit >= data.total} onClick={() => setOffset(offset + limit)}>Next</button></div></>}</>}</section>;
+}
 function PortfolioTable({ title, rows }: { title: string; rows: PortfolioRow[] }) {
   const [sort, setSort] = useState<keyof PortfolioRow>('tradingsymbol');
   const [ascending, setAscending] = useState(true);
@@ -22,6 +47,25 @@ function App() {
   const [kiteStatus, setKiteStatus] = useState('Checking connection…');
   const [portfolio, setPortfolio] = useState<{ holdings: PortfolioRow[]; positions: PortfolioRow[]; retrieved_at: string } | null>(null);
   const [portfolioMessage, setPortfolioMessage] = useState('');
+  const [instrumentMessage, setInstrumentMessage] = useState('Checking instrument data…');
+  const [showInstruments, setShowInstruments] = useState(false);
+  async function instrumentStatus() {
+    try {
+      const response = await fetch('/api/v1/instruments/status');
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      setInstrumentMessage(data.retrieved_at ? `${data.count} listings; retrieved ${new Date(data.retrieved_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST.` : 'No instrument snapshot yet.');
+    } catch { setInstrumentMessage('Instrument database unavailable. Check the database and migrations.'); }
+  }
+  useEffect(() => { void instrumentStatus(); }, []);
+  async function syncInstruments() {
+    setInstrumentMessage('Syncing the Kite instrument master…');
+    try {
+      const response = await fetch('/api/v1/instruments/sync', { method: 'POST' });
+      if (!response.ok) throw new Error(response.status === 401 ? 'Reconnect Kite before syncing.' : 'Sync failed. Check Kite, database and migrations.');
+      await instrumentStatus();
+    } catch (error) { setInstrumentMessage(error instanceof Error ? error.message : 'Sync failed.'); }
+  }
   async function loadPortfolio() {
     setPortfolioMessage('Loading portfolio…');
     try {
@@ -93,7 +137,7 @@ function App() {
   }
   function toggleTheme() { const next = theme === 'light' ? 'dark' : 'light'; setTheme(next); localStorage.setItem('theme', next); }
   return <main data-theme={theme}><header><div><p className="eyebrow">PERSONAL RESEARCH WORKSPACE</p><h1>Indian Stock Analysis</h1></div><button className="theme-toggle" onClick={toggleTheme} aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`} title={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`}><span aria-hidden="true">{theme === 'light' ? '☾' : '☀'}</span></button></header>
-    {!signedIn ? <section className="card login"><h2>Sign in</h2><p>Enter the local application password configured in your environment.</p><form onSubmit={login}><label htmlFor="password">Password</label><input id="password" type="password" value={password} onChange={event => setPassword(event.target.value)} required /><button type="submit">Sign in</button></form>{message && <p role="alert">{message}</p>}</section> : <><section className="notice"><strong>Foundation in development</strong><p>Portfolio data is read-only. Market analysis and recommendations are not yet available. No orders can be placed.</p></section><div className="grid"><section className="card"><h2>Market overview</h2><p>Market data unavailable</p></section><section className="card"><h2>Zerodha connection</h2><p role="status">{kiteStatus}</p><button onClick={connectKite}>Connect Kite</button> <button onClick={disconnectKite}>Clear local session</button><p><button onClick={loadPortfolio}>Load portfolio</button></p><p role="status">{portfolioMessage}</p></section><section className="card"><h2>Trading capital</h2><p>Set the amount available for trading in rupees.</p><form onSubmit={saveCapital}><label htmlFor="capital">Amount (₹)</label><input id="capital" type="number" min="0.01" step="0.01" value={capital} onChange={event => setCapital(event.target.value)} required /><button type="submit">Save capital</button></form>{capitalMessage && <p role="status">{capitalMessage}</p>}</section><section className="card"><h2>Research and backtesting</h2><p>Historical data and analysis are not available yet.</p></section></div>{portfolio && <><p>Broker snapshot retrieved {new Date(portfolio.retrieved_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST. Prices may be delayed or stale. Holdings and positions can overlap and are not aggregated.</p><PortfolioTable title="Holdings" rows={portfolio.holdings}/><PortfolioTable title="Cash equity positions (net)" rows={portfolio.positions}/></>}</>}
+    {!signedIn ? <section className="card login"><h2>Sign in</h2><p>Enter the local application password configured in your environment.</p><form onSubmit={login}><label htmlFor="password">Password</label><input id="password" type="password" value={password} onChange={event => setPassword(event.target.value)} required /><button type="submit">Sign in</button></form>{message && <p role="alert">{message}</p>}</section> : <><section className="notice"><strong>Foundation in development</strong><p>Portfolio data is read-only. Market analysis and recommendations are not yet available. No orders can be placed.</p></section><div className="grid"><section className="card"><h2>Instrument master</h2><p role="status">{instrumentMessage}</p><button onClick={syncInstruments}>Sync instruments</button> <button onClick={() => setShowInstruments(!showInstruments)}>{showInstruments ? "Hide listings" : "View listings"}</button><p>NSE/BSE listings classified as EQ by Kite; stock eligibility and NIFTY 50 membership are not yet verified.</p></section><section className="card"><h2>Zerodha connection</h2><p role="status">{kiteStatus}</p><button onClick={connectKite}>Connect Kite</button> <button onClick={disconnectKite}>Clear local session</button><p><button onClick={loadPortfolio}>Load portfolio</button></p><p role="status">{portfolioMessage}</p></section><section className="card"><h2>Trading capital</h2><p>Set the amount available for trading in rupees.</p><form onSubmit={saveCapital}><label htmlFor="capital">Amount (₹)</label><input id="capital" type="number" min="0.01" step="0.01" value={capital} onChange={event => setCapital(event.target.value)} required /><button type="submit">Save capital</button></form>{capitalMessage && <p role="status">{capitalMessage}</p>}</section><section className="card"><h2>Research and backtesting</h2><p>Historical data and analysis are not available yet.</p></section></div>{showInstruments && <InstrumentListings key={instrumentMessage} />}{portfolio && <><p>Broker snapshot retrieved {new Date(portfolio.retrieved_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST. Prices may be delayed or stale. Holdings and positions can overlap and are not aggregated.</p><PortfolioTable title="Holdings" rows={portfolio.holdings}/><PortfolioTable title="Cash equity positions (net)" rows={portfolio.positions}/></>}</>}
   </main>;
 }
 createRoot(document.getElementById('root')!).render(<App />);

@@ -1,6 +1,9 @@
 """Local Kite session with encrypted token persistence."""
 import hashlib
 import json
+import csv
+import gzip
+import io
 import os
 import secrets
 import time
@@ -160,3 +163,42 @@ def portfolio():
         "positions": [clean(row) for row in positions["net"] if isinstance(row, dict) and row.get("exchange") in {"NSE", "BSE"} and row.get("product") == "CNC"],
         "retrieved_at": datetime.now(timezone.utc).isoformat(),
     }
+
+
+def fetch_equity_instruments():
+    """Fetch and validate the daily instrument dump before any database write."""
+    token = _current_token()
+    if not token:
+        raise HTTPException(401, "Connect Kite before syncing instruments")
+    try:
+        response = httpx.get("https://api.kite.trade/instruments", headers={"X-Kite-Version": "3", "Authorization": f"token {os.getenv('KITE_API_KEY', '')}:{token}"}, timeout=45.0)
+        if response.status_code == 403:
+            _clear_token()
+            raise HTTPException(401, "Kite session expired; reconnect")
+        response.raise_for_status()
+        raw = response.content
+        if raw.startswith(b'\x1f\x8b'):
+            raw = gzip.decompress(raw)
+        reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")))
+        required = {"instrument_token", "exchange_token", "tradingsymbol", "name", "instrument_type", "segment", "exchange", "tick_size", "lot_size"}
+        if not required.issubset(reader.fieldnames or []):
+            raise ValueError("Missing columns")
+        records = []
+        seen = set()
+        for row in reader:
+            if row["exchange"] not in {"NSE", "BSE"} or row["segment"] != row["exchange"] or row["instrument_type"] != "EQ":
+                continue
+            symbol = row["tradingsymbol"].strip()
+            key = (row["exchange"], symbol)
+            token_value, lot_size = int(row["instrument_token"]), int(row["lot_size"])
+            from decimal import Decimal
+            tick = Decimal(row["tick_size"])
+            if not symbol or token_value <= 0 or lot_size <= 0 or not tick.is_finite() or tick <= 0 or key in seen:
+                raise ValueError("Invalid instrument")
+            seen.add(key)
+            records.append({"exchange": row["exchange"], "symbol": symbol, "name": row["name"].strip(), "instrument_token": token_value, "exchange_token": row["exchange_token"], "tick_size": tick, "lot_size": lot_size})
+        if {r["exchange"] for r in records} != {"NSE", "BSE"}:
+            raise ValueError("Incomplete exchanges")
+        return records
+    except (httpx.HTTPError, ValueError, ArithmeticError, UnicodeError, OSError, KeyError, EOFError) as exc:
+        raise HTTPException(502, "Instrument data unavailable or invalid; no changes saved") from exc

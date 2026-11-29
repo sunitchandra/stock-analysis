@@ -5,9 +5,9 @@ from decimal import Decimal
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import Column, DateTime, Integer, MetaData, Numeric, Table, create_engine, func, select, text
+from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Integer, MetaData, Numeric, String, Table, UniqueConstraint, create_engine, func, select, text
 from starlette.middleware.sessions import SessionMiddleware
 from app import kite
 
@@ -26,6 +26,19 @@ settings_versions = Table(
     Column("id", Integer, primary_key=True),
     Column("trading_capital", Numeric(14, 2), nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+)
+instrument_snapshots = Table(
+    "instrument_snapshots", metadata, Column("id", Integer, primary_key=True),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("source", String(32), nullable=False), Column("record_count", Integer, nullable=False),
+)
+instruments = Table(
+    "instruments", metadata, Column("id", Integer, primary_key=True),
+    Column("snapshot_id", Integer, ForeignKey("instrument_snapshots.id"), nullable=False, index=True),
+    Column("exchange", String(8), nullable=False), Column("symbol", String(80), nullable=False),
+    Column("name", String(255), nullable=False), Column("instrument_token", BigInteger, nullable=False),
+    Column("exchange_token", String(40), nullable=False), Column("tick_size", Numeric(16, 6), nullable=False),
+    Column("lot_size", Integer, nullable=False), UniqueConstraint("snapshot_id", "exchange", "symbol"),
 )
 app = FastAPI(title="Indian Stock Analysis", version="0.1.0")
 app.add_middleware(SessionMiddleware, secret_key=secret, same_site="strict", https_only=False)
@@ -114,3 +127,43 @@ def set_capital(payload: Capital) -> dict:
         result = connection.execute(settings_versions.insert().values(trading_capital=payload.trading_capital))
         version = result.inserted_primary_key[0]
     return {"trading_capital": str(payload.trading_capital), "version": version}
+
+
+@app.post("/api/v1/instruments/sync", dependencies=[Depends(check_origin), Depends(authenticated)])
+def sync_instruments() -> dict:
+    records = kite.fetch_equity_instruments()
+    with engine.begin() as connection:
+        result = connection.execute(instrument_snapshots.insert().values(source="kite", record_count=len(records)))
+        snapshot_id = result.inserted_primary_key[0]
+        for start in range(0, len(records), 500):
+            connection.execute(instruments.insert(), [{**row, "snapshot_id": snapshot_id} for row in records[start:start + 500]])
+    return {"snapshot_id": snapshot_id, "count": len(records)}
+
+
+@app.get("/api/v1/instruments/status", dependencies=[Depends(authenticated)])
+def instruments_status() -> dict:
+    with engine.connect() as connection:
+        row = connection.execute(select(instrument_snapshots).order_by(instrument_snapshots.c.id.desc()).limit(1)).mappings().first()
+    return {"snapshot_id": row["id"], "count": row["record_count"], "retrieved_at": row["created_at"]} if row else {"snapshot_id": None, "count": 0, "retrieved_at": None}
+
+
+@app.get("/api/v1/instruments", dependencies=[Depends(authenticated)])
+def list_instruments(search: str = Query(default="", max_length=80), exchange: str = "", sort: str = "symbol", direction: str = "asc", offset: int = Query(default=0, ge=0), limit: int = Query(default=25, ge=1, le=100)) -> dict:
+    sortable = {name: instruments.c[name] for name in ("symbol", "name", "exchange", "instrument_token", "tick_size", "lot_size")}
+    if sort not in sortable or direction not in {"asc", "desc"} or exchange not in {"", "NSE", "BSE"}:
+        raise HTTPException(422, "Invalid sort, direction or exchange")
+    with engine.connect() as connection:
+        snapshot_id = connection.scalar(select(func.max(instrument_snapshots.c.id)) )
+        if snapshot_id is None:
+            return {"items": [], "total": 0, "snapshot_id": None, "offset": offset, "limit": limit}
+        filters = [instruments.c.snapshot_id == snapshot_id]
+        if exchange:
+            filters.append(instruments.c.exchange == exchange)
+        if search.strip():
+            term = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            filters.append(instruments.c.symbol.ilike(f"%{term}%", escape="\\") | instruments.c.name.ilike(f"%{term}%", escape="\\"))
+        total = connection.scalar(select(func.count()).select_from(instruments).where(*filters))
+        column = sortable[sort]
+        order = column.asc() if direction == "asc" else column.desc()
+        rows = connection.execute(select(instruments).where(*filters).order_by(order, instruments.c.id.asc()).offset(offset).limit(limit)).mappings().all()
+    return {"items": [{"exchange": r["exchange"], "symbol": r["symbol"], "name": r["name"], "instrument_token": r["instrument_token"], "tick_size": str(r["tick_size"]), "lot_size": r["lot_size"]} for r in rows], "total": total, "snapshot_id": snapshot_id, "offset": offset, "limit": limit}
