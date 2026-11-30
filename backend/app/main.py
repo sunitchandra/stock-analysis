@@ -2,7 +2,7 @@
 import hmac
 import os
 from decimal import Decimal
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -10,7 +10,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import JSON, BigInteger, Column, Date, DateTime, ForeignKey, Integer, MetaData, Numeric, String, Table, UniqueConstraint, create_engine, func, select, text
 from starlette.middleware.sessions import SessionMiddleware
-from app import action_review, kite, nifty, historical, reference_data, portfolio_summary
+from app import action_review, kite, nifty, historical, reference_data, portfolio_summary, research_readiness
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env", override=False)
 
@@ -44,6 +44,7 @@ instruments = Table(
 universe_snapshots = Table("universe_snapshots", metadata, Column("id", Integer, primary_key=True), Column("retrieved_at", DateTime(timezone=True), nullable=False, server_default=func.now()), Column("source_url", String(500), nullable=False), Column("content_sha256", String(64), nullable=False), Column("instrument_snapshot_id", Integer, ForeignKey("instrument_snapshots.id"), nullable=True), Column("index_code", String(40), nullable=False, server_default="nifty50"))
 universe_members = Table("universe_members", metadata, Column("id", Integer, primary_key=True), Column("snapshot_id", Integer, ForeignKey("universe_snapshots.id"), nullable=False, index=True), Column("symbol", String(80), nullable=False), Column("isin", String(12), nullable=False), Column("name", String(255), nullable=False), Column("industry", String(255), nullable=False), Column("series", String(20), nullable=False), Column("instrument_id", Integer, ForeignKey("instruments.id"), nullable=True), UniqueConstraint("snapshot_id", "symbol"), UniqueConstraint("snapshot_id", "isin"))
 portfolio_snapshots = Table("portfolio_snapshots", metadata, Column("id", Integer, primary_key=True), Column("retrieved_at", DateTime(timezone=True), nullable=False), Column("source", String(32), nullable=False), Column("holdings", JSON, nullable=False), Column("positions", JSON, nullable=False))
+funds_snapshots = Table("funds_snapshots", metadata, Column("id", Integer, primary_key=True), Column("retrieved_at", DateTime(timezone=True), nullable=False), Column("source", String(32), nullable=False), Column("figures", JSON, nullable=False))
 history_runs = Table("history_runs", metadata, Column("id", Integer, primary_key=True), Column("universe_member_id", Integer, ForeignKey("universe_members.id"), nullable=False), Column("symbol", String(80), nullable=False), Column("isin", String(12), nullable=False), Column("instrument_token", BigInteger, nullable=False), Column("interval", String(16), nullable=False), Column("requested_from", Date, nullable=False), Column("requested_to", Date, nullable=False), Column("source", String(32), nullable=False), Column("adjustment_basis", String(80), nullable=False), Column("status", String(24), nullable=False), Column("error", String(500), nullable=True), Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()), Column("completed_at", DateTime(timezone=True), nullable=True), Column("candle_count", Integer, nullable=False, server_default="0"))
 historical_prices = Table("historical_prices", metadata, Column("id", Integer, primary_key=True), Column("run_id", Integer, ForeignKey("history_runs.id"), nullable=False, index=True), Column("candle_date", Date, nullable=False), Column("source_timestamp", DateTime(timezone=True), nullable=False), Column("open", Numeric(24, 8), nullable=False), Column("high", Numeric(24, 8), nullable=False), Column("low", Numeric(24, 8), nullable=False), Column("close", Numeric(24, 8), nullable=False), Column("volume", BigInteger, nullable=False), UniqueConstraint("run_id", "candle_date"))
 reference_imports = Table("reference_imports", metadata, Column("id", Integer, primary_key=True), Column("kind", String(32), nullable=False), Column("source_url", String(500), nullable=False), Column("sha256", String(64), nullable=False), Column("imported_at", DateTime(timezone=True), nullable=False, server_default=func.now()), Column("row_count", Integer, nullable=False))
@@ -90,6 +91,31 @@ def check_origin(request: Request) -> None:
 
 
 app.include_router(kite.router, dependencies=[Depends(authenticated)])
+
+
+@app.get("/api/v1/research/readiness", dependencies=[Depends(authenticated)])
+def research_readiness_status() -> dict:
+    """Report known blockers; this endpoint never creates a recommendation."""
+    with engine.connect() as connection:
+        snapshot = connection.execute(select(portfolio_snapshots).order_by(portfolio_snapshots.c.id.desc()).limit(1)).mappings().first()
+        funds = connection.execute(select(funds_snapshots).order_by(funds_snapshots.c.id.desc()).limit(1)).mappings().first()
+    return research_readiness.overall_readiness(dict(snapshot) if snapshot else None, as_of=datetime.now(timezone.utc), funds=dict(funds) if funds else None)
+
+
+@app.get("/api/v1/funds/latest", dependencies=[Depends(authenticated)])
+def latest_funds() -> dict:
+    with engine.connect() as connection:
+        row = connection.execute(select(funds_snapshots).order_by(funds_snapshots.c.id.desc()).limit(1)).mappings().first()
+    return {"snapshot": {**row["figures"], "retrieved_at": row["retrieved_at"]} if row else None}
+
+
+@app.post("/api/v1/funds/refresh", dependencies=[Depends(check_origin), Depends(authenticated)])
+def refresh_funds() -> dict:
+    snapshot = kite.fetch_equity_funds()
+    timestamp = datetime.fromisoformat(snapshot.pop("retrieved_at"))
+    with engine.begin() as connection:
+        connection.execute(funds_snapshots.insert().values(retrieved_at=timestamp, source="kite", figures=snapshot))
+    return {"snapshot": {**snapshot, "retrieved_at": timestamp}}
 
 
 @app.middleware("http")
@@ -356,6 +382,39 @@ def daily_coverage(index_code: str = "nifty50") -> dict:
                 entry["latest_run"] = {"id": run["id"], "status": run["status"], "requested_from": run["requested_from"], "requested_to": run["requested_to"], "first_candle": dates[0] if dates else None, "last_candle": dates[-1] if dates else None, "candle_count": run["candle_count"], "retrieved_at": run["completed_at"], "source": run["source"], "adjustment_basis": run["adjustment_basis"], "candidate_weekday_count": len(candidates), "candidate_weekdays": candidates[:30], "error": run["error"], "identity_differs": run["symbol"] != member["symbol"] or run_series != member["series"] or run["instrument_token"] != member["instrument_token"], "analysis_ready": False}
             output.append(entry)
     return {"universe": f"current_{index_code}", "snapshot_available": snapshot_id is not None, "calendar_status": "unverified", "coverage": output}
+
+
+@app.get('/api/v1/research/index-preview', dependencies=[Depends(authenticated)])
+def index_research_preview(index_code: str = 'nifty50') -> dict:
+    """Unverified technical research only; no actionable recommendations."""
+    if index_code not in nifty.INDICES:
+        raise HTTPException(422, 'Unknown index')
+    import pandas as pd
+    from app import research_preview
+    today = datetime.now(historical.IST).date()
+    result = []
+    with engine.connect() as connection:
+        snapshot_id = connection.scalar(select(func.max(universe_snapshots.c.id)).where(universe_snapshots.c.index_code == index_code))
+        members = connection.execute(select(universe_members.c.symbol, universe_members.c.isin, universe_members.c.series, instruments.c.instrument_token).select_from(universe_members.outerjoin(instruments, universe_members.c.instrument_id == instruments.c.id)).where(universe_members.c.snapshot_id == snapshot_id).order_by(universe_members.c.symbol)).mappings().all()
+        for member in members:
+            item = {'symbol': member['symbol'], 'isin': member['isin'], 'recommendation': 'NO TRADE', 'status': 'NO HISTORY', 'score': None, 'checks': [], 'price': None, 'price_date': None, 'run_id': None, 'reason': 'No completed matching history.'}
+            run = connection.execute(select(history_runs).where(history_runs.c.isin == member['isin'], history_runs.c.interval == 'day').order_by(history_runs.c.id.desc()).limit(1)).mappings().first()
+            if run and run['status'] == 'complete' and member['series'] == 'EQ' and run['symbol'] == member['symbol'] and run['instrument_token'] == member['instrument_token']:
+                rows = connection.execute(select(historical_prices.c.candle_date, historical_prices.c.open, historical_prices.c.high, historical_prices.c.low, historical_prices.c.close, historical_prices.c.volume).where(historical_prices.c.run_id == run['id'], historical_prices.c.candle_date < today).order_by(historical_prices.c.candle_date)).mappings().all()
+                if rows:
+                    # Midnight of the next day is a conservative upper bound, not a verified exchange close.
+                    index = pd.DatetimeIndex([datetime.combine(row['candle_date'] + timedelta(days=1), time.min, tzinfo=historical.IST) for row in rows])
+                    frame = pd.DataFrame([{key: row[key] for key in ('open', 'high', 'low', 'close', 'volume')} for row in rows], index=index)
+                    frame['is_complete'] = True
+                    try:
+                        item.update(research_preview.preview(frame, as_of=pd.Timestamp(datetime.now(timezone.utc))))
+                        item.update({'price': float(rows[-1]['close']), 'price_date': rows[-1]['candle_date'], 'run_id': run['id'], 'reason': 'Research preview only; data, liquidity, market and sector checks remain unverified.'})
+                    except (ValueError, ArithmeticError, TypeError, OverflowError):
+                        item.update({'status': 'INVALID DATA', 'reason': 'Saved candles failed validation.'})
+            elif run:
+                item.update({'status': 'REVIEW REQUIRED', 'run_id': run['id'], 'reason': 'Latest retrieval failed or its security mapping differs from the selected index.'})
+            result.append(item)
+    return {'index_code': index_code, 'snapshot_available': snapshot_id is not None, 'research_only': True, 'strategy_version': 'swing-breakout-preview-1', 'items': result}
 
 
 @app.get("/api/v1/history/daily/summary", dependencies=[Depends(authenticated)])

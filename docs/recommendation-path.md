@@ -1,0 +1,35 @@
+# Path to recommendation research
+
+The first milestone is a research-only candidate workflow, followed by a chronologically tested strategy and paper trading. No automated execution is planned. Two years of real-time paper trading is the agreed validation period, not a historical simulation.
+
+1. Identify permitted sources and establish point-in-time identity, corporate-action treatment and data freshness. A historical exchange calendar remains deferred, so session completeness cannot yet be asserted.
+2. Implement deterministic, configurable strategy and portfolio risk checks with explicit NO TRADE outcomes. Unavailable liquidity, holdings, correlation, drawdown or market regime data must not be treated as a pass.
+3. Persist input provenance, decisions, reasons, timestamps and strategy versions. Present the result in the dashboard with any outstanding limitations.
+4. Backtest with documented execution assumptions, chronological validation and a held-out test period. Current index constituents cannot represent point-in-time membership; source rights and adjustment correctness must be established before meaningful testing. Include costs and slippage without assuming profitability.
+5. Run real-time paper trading and review the results before considering recommendations for manual live trading.
+
+## Implemented risk foundation
+
+`app.trade_risk` sizes hypothetical long-only entries using a user-supplied capital base, available cash, existing exposure and position count. It calculates an estimated cost-inclusive reward/risk ratio and limits quantity by risk budget, exposure and cash reserve. Inputs and thresholds are explicit and validated; insufficient room or a failed rule produces no trade. The conservative capital estimate reserves the full estimated round-trip cost up front. Price gaps and actual costs may exceed the planned risk.
+
+This pure function is not connected to stored history, portfolio data, UI, alerts or a trading decision. It does not establish strategy validity, liquidity, correlation, drawdown, data freshness or corporate-action correctness; those checks remain required before integration.
+
+## Experimental swing breakout screen
+
+`app.swing_breakout` is an internal research screen using a completed-bar close above the highest high of the preceding 20 bars, price above EMA 20 above EMA 50, RSI at least 50, and volume at least 1.5 times the preceding 20-bar average. A close more than 3% above resistance is excluded. These initial thresholds are configurable function inputs and are research assumptions, not optimized or proven profitable. Resistance excludes the current bar. The calculation rejects future and incomplete candles; thresholds and data must be fixed before a backtest.
+
+The screen fails closed unless separate data eligibility, freshness, liquidity, market, sector and relative-strength checks all pass. These checks are not implemented by this function and caller assertions do not independently verify their evidence. A passing result is labelled **RESEARCH SETUP**, not a buy recommendation; it does not calculate entries, stops, targets or position sizing. It remains disconnected from real data, the dashboard, alerts and the risk function pending the data checks, portfolio integration and strategy validation described above.
+
+The **Research screen** offers a separate, explicitly unverified preview of the same four technical criteria for current index constituents using saved daily candles. A count out of four is not the planned 100-point score. The preview uses the latest matching retrieval, excludes today's candle, shows its date and run, and always returns NO TRADE. Midnight following each candle date is used as a conservative timestamp upper bound, not a claimed exchange close. No entry, stop, target or quantity is provided from unverified data. The preview uses imported current index membership and provider-adjusted history whose source rights, identity, corporate actions and calendar remain unresolved.
+
+`app.backtest` contains a standalone synthetic-data execution simulator: signals execute at the next open, stop/target collisions take the stop first, and configurable slippage and one-way costs are applied. Costs are caller assumptions, not an implementation of Indian brokerage and statutory charges. It is not connected to stored history. Chronological train/validation/test orchestration, point-in-time membership, realistic fee schedules and performance analytics remain necessary before any valid strategy backtest.
+
+## Readiness report
+
+`GET /api/v1/research/readiness` reports existing portfolio-snapshot issues and known project-wide blockers. A recent snapshot means only that the retrieval occurred within 30 minutes; Kite snapshot prices do not provide verified last-trade timestamps. Missing, duplicated or invalid holdings and any nonzero or unknown positions are flagged for reconciliation. Cash availability and price freshness are currently unavailable, so portfolio readiness always remains false. The other data, market and validation statuses represent known implementation gaps, not a live audit of source quality. The overview displays these blockers. This endpoint does not enable the screen or generate recommendations.
+
+The Portfolio page can manually refresh and save broker-reported equity funds from Kite. It displays raw cash, current available balance, net funds and collateral as separate figures. They may include margin or unsettled funds and are not yet interpreted as cash-only buying power. The readiness report lists nonzero positions as possible holding overlaps when exchange and trading symbol match; this is provisional and quantities are never added or subtracted automatically. Broker funds, pending orders, cross-exchange identity, position settlement and fresh prices must be reconciled before a reliable risk-sizing input is available.
+
+The Portfolio page also provides manual, read-only checks of holdings using Kite's detailed quote endpoint and the day's order book. Quote timestamps are displayed as returned; timestamps without an explicit timezone offset are marked unverified rather than guessed. An offset-qualified timestamp is compared with the retrieval time using a 30-minute convention; it is not proof of an executable price or market session. Missing quotes remain unavailable. The order review retains nonterminal, unknown and inconsistent records; it does not include GTT triggers, does not calculate commitments, and does not deduct amounts that may already be reflected in margins. Both checks are temporary and do not establish readiness or create, modify or cancel orders.
+
+GTT triggers have a separate manual read-only review. Active, triggered, disabled and unknown statuses remain visible; expired, cancelled, rejected and deleted statuses are omitted. Missing trigger details are flagged, and trigger legs are not added together as commitments: two-leg triggers or already triggered orders can overlap with each other or the regular order book. Kite's list has source-specific visibility limits. Results are not saved and do not verify available cash.

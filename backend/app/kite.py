@@ -10,7 +10,7 @@ import time
 import math
 import re
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -178,8 +178,124 @@ def fetch_portfolio():
     }
 
 
+def fetch_equity_funds():
+    """Retrieve broker-reported figures; none are assumed to be cash-only buying power."""
+    from decimal import Decimal, InvalidOperation
+    data = _get_broker_data('/user/margins/equity')
+    if not isinstance(data, dict) or not isinstance(data.get('enabled'), bool) or not isinstance(data.get('available'), dict):
+        raise HTTPException(502, 'Kite returned invalid equity funds')
+    fields = {'net': data.get('net'), 'cash': data['available'].get('cash'), 'live_balance': data['available'].get('live_balance'), 'collateral': data['available'].get('collateral')}
+    parsed = {}
+    try:
+        for key, value in fields.items():
+            if value is None or isinstance(value, bool):
+                raise ValueError('Missing funds value')
+            number = Decimal(str(value))
+            if not number.is_finite() or abs(number) >= Decimal('10000000000000000'):
+                raise ValueError('Invalid funds value')
+            parsed[key] = str(number)
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise HTTPException(502, 'Kite returned invalid equity funds') from exc
+    return {'enabled': data['enabled'], **parsed, 'retrieved_at': datetime.now(timezone.utc).isoformat()}
+
+
 class QuoteRequest(BaseModel):
     instruments: list[str] = Field(min_length=1, max_length=100)
+
+
+def quote_freshness(value, as_of: datetime, max_age: timedelta = timedelta(minutes=30)) -> str:
+    """Only offset-qualified timestamps can establish age; local time is not guessed."""
+    if not isinstance(value, str):
+        return 'unverified'
+    try:
+        timestamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            return 'timezone_unverified'
+        age = as_of - timestamp.astimezone(timezone.utc)
+        return 'future' if age < timedelta(0) else 'stale' if age > max_age else 'recent'
+    except (ValueError, OverflowError):
+        return 'unverified'
+
+
+@router.post('/quotes/detailed')
+def detailed_quotes(payload: QuoteRequest):
+    global _last_quote_request
+    keys = list(dict.fromkeys(payload.instruments))
+    if any(not re.fullmatch(r'(?:NSE|BSE):[^\s:]{1,80}', key) for key in keys):
+        raise HTTPException(422, 'Invalid exchange or symbol')
+    token = _current_token()
+    if not token:
+        raise HTTPException(401, 'Connect Kite to load prices')
+    try:
+        with _quote_lock:
+            delay = 1.05 - (time.monotonic() - _last_quote_request)
+            if delay > 0:
+                time.sleep(delay)
+            _last_quote_request = time.monotonic()
+            response = httpx.get('https://api.kite.trade/quote', params=[('i', key) for key in keys], headers={'X-Kite-Version': '3', 'Authorization': f"token {os.getenv('KITE_API_KEY', '')}:{token}"}, timeout=10.0)
+        if response.status_code == 403:
+            _clear_token()
+            raise HTTPException(401, 'Kite session expired; reconnect')
+        response.raise_for_status()
+        body = response.json()
+        if body.get('status') != 'success' or not isinstance(body.get('data'), dict):
+            raise ValueError('Invalid quote response')
+        as_of = datetime.now(timezone.utc)
+        quotes = {}
+        for key in keys:
+            row = body['data'].get(key)
+            row = row if isinstance(row, dict) else {}
+            price = row.get('last_price')
+            price = price if isinstance(price, (int, float)) and not isinstance(price, bool) and math.isfinite(price) and price > 0 else None
+            last_trade = row.get('last_trade_time') if isinstance(row.get('last_trade_time'), str) else None
+            exchange_time = row.get('timestamp') if isinstance(row.get('timestamp'), str) else None
+            quotes[key] = {'last_price': price, 'last_trade_time': last_trade, 'exchange_timestamp': exchange_time, 'freshness': quote_freshness(last_trade, as_of) if price is not None else 'unavailable'}
+        return {'quotes': quotes, 'retrieved_at': as_of.isoformat(), 'freshness_threshold_minutes': 30}
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        raise HTTPException(502, 'Detailed quotes unavailable; retry later') from exc
+
+
+@router.get('/orders/review')
+def review_orders():
+    """Return nonterminal or unrecognized orders for manual review, never place orders."""
+    orders = _get_broker_data('/orders')
+    if not isinstance(orders, list) or any(not isinstance(row, dict) for row in orders):
+        raise HTTPException(502, 'Kite returned an invalid order book')
+    terminal = {'COMPLETE', 'CANCELLED', 'REJECTED'}
+    pending = []
+    for row in orders:
+        status = row.get('status')
+        remaining = row.get('pending_quantity')
+        if isinstance(status, str) and status.upper() in terminal and isinstance(remaining, int) and not isinstance(remaining, bool) and remaining == 0:
+            continue
+        pending.append({name: row.get(name) for name in ('exchange', 'tradingsymbol', 'transaction_type', 'product', 'order_type', 'status', 'pending_quantity', 'price', 'trigger_price')})
+    return {'orders': pending, 'retrieved_at': datetime.now(timezone.utc).isoformat(), 'cash_commitment': None, 'note': 'Order status and broker margin overlap require reconciliation; no cash commitment is calculated.'}
+
+
+@router.get('/gtt/review')
+def review_gtt():
+    """Review active, triggered, disabled and unknown triggers without changing them."""
+    triggers = _get_broker_data('/gtt/triggers')
+    if not isinstance(triggers, list) or any(not isinstance(row, dict) for row in triggers):
+        raise HTTPException(502, 'Kite returned an invalid GTT list')
+    terminal = {'expired', 'cancelled', 'rejected', 'deleted'}
+    items = []
+    for row in triggers:
+        status = row.get('status')
+        if isinstance(status, str) and status.lower() in terminal:
+            continue
+        condition = row.get('condition') if isinstance(row.get('condition'), dict) else {}
+        legs = row.get('orders')
+        valid_legs = isinstance(legs, list) and bool(legs) and all(isinstance(leg, dict) for leg in legs)
+        items.append({
+            'status': status if isinstance(status, str) else None,
+            'type': row.get('type') if isinstance(row.get('type'), str) else None,
+            'exchange': condition.get('exchange') if isinstance(condition.get('exchange'), str) else None,
+            'tradingsymbol': condition.get('tradingsymbol') if isinstance(condition.get('tradingsymbol'), str) else None,
+            'legs': [{**{key: leg.get(key) if isinstance(leg.get(key), str) else None for key in ('transaction_type', 'product', 'order_type')}, 'quantity': leg.get('quantity') if isinstance(leg.get('quantity'), int) and not isinstance(leg.get('quantity'), bool) else None} for leg in legs] if valid_legs else [],
+            'details_complete': valid_legs and isinstance(condition.get('exchange'), str) and bool(condition['exchange']) and isinstance(condition.get('tradingsymbol'), str) and bool(condition['tradingsymbol']) and all(isinstance(leg.get('transaction_type'), str) and bool(leg['transaction_type']) and isinstance(leg.get('product'), str) and bool(leg['product']) and isinstance(leg.get('quantity'), int) and not isinstance(leg['quantity'], bool) and leg['quantity'] > 0 for leg in legs),
+        })
+    return {'triggers': items, 'retrieved_at': datetime.now(timezone.utc).isoformat(), 'cash_commitment': None, 'note': 'Trigger and order-book states can overlap; amounts are not calculated.'}
 
 
 @router.post("/quotes")
