@@ -203,6 +203,33 @@ class QuoteRequest(BaseModel):
     instruments: list[str] = Field(min_length=1, max_length=100)
 
 
+def resolve_nifty50_token() -> int:
+    """Resolve the index token from Kite's documented exchange:symbol quote."""
+    global _last_quote_request
+    token = _current_token()
+    if not token:
+        raise HTTPException(401, 'Connect Kite before retrieving benchmark history')
+    try:
+        with _quote_lock:
+            delay = 1.05 - (time.monotonic() - _last_quote_request)
+            if delay > 0:
+                time.sleep(delay)
+            _last_quote_request = time.monotonic()
+            response = httpx.get('https://api.kite.trade/quote/ltp', params={'i':'NSE:NIFTY 50'}, headers={'X-Kite-Version':'3', 'Authorization':f"token {os.getenv('KITE_API_KEY', '')}:{token}"}, timeout=10.0)
+        if response.status_code == 403:
+            _clear_token()
+            raise HTTPException(401, 'Kite session expired; reconnect')
+        response.raise_for_status()
+        body = response.json()
+        quote = body.get('data', {}).get('NSE:NIFTY 50') if body.get('status') == 'success' and isinstance(body.get('data'), dict) else None
+        value = quote.get('instrument_token') if isinstance(quote, dict) else None
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            raise ValueError('Missing benchmark token')
+        return value
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        raise HTTPException(502, 'NIFTY 50 token unavailable from Kite') from exc
+
+
 def quote_freshness(value, as_of: datetime, max_age: timedelta = timedelta(minutes=30)) -> str:
     """Only offset-qualified timestamps can establish age; local time is not guessed."""
     if not isinstance(value, str):

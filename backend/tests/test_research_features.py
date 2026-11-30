@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 from pandas.testing import assert_frame_equal
 
-from app.research_features import confirmed_structure, relative_returns
+from app.research_features import benchmark_observation, confirmed_structure, relative_returns
 
 
 def bars(closes, highs=None, lows=None):
@@ -25,6 +25,9 @@ def test_relative_returns_use_matching_windows_and_difference():
     assert result.iloc[2]["stock_return"] == pytest.approx(.2)
     assert result.iloc[2]["benchmark_return"] == pytest.approx(.1)
     assert result.iloc[2]["relative_return"] == pytest.approx(.1)
+    assert benchmark_observation(stock, None, as_of=stock.index[-1], lookback=2)['status'] == 'unavailable'
+    observation = benchmark_observation(stock, benchmark, as_of=stock.index[-1], lookback=2)
+    assert observation['status'] == 'calculated_unverified'
 
 
 def test_missing_benchmark_bar_invalidates_whole_comparison_window():

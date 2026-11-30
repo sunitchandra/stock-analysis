@@ -2,8 +2,29 @@ from datetime import date, datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+import pandas as pd
 
-from app import main
+from app import main, research_preview
+
+
+def test_validation_blockers_distinguish_unmet_technical_setup():
+    passing = research_preview.validation_blockers('TECHNICAL CHECKS MET')
+    failing = research_preview.validation_blockers('CHECKS NOT MET')
+    assert len(failing) == len(passing) + 1
+    assert 'Technical setup' in failing[0]
+    assert any('backtesting' in reason for reason in passing)
+
+
+def test_breakout_signal_matches_preview_and_is_causal():
+    index = pd.date_range('2024-01-01', periods=70, tz='UTC')
+    closes = [100 + i * .2 for i in range(70)]
+    closes[-1] += .5
+    frame = pd.DataFrame({'open': closes, 'high': [v+.2 for v in closes], 'low': [v-.2 for v in closes], 'close': closes, 'volume': [1000]*69 + [2000], 'is_complete': True}, index=index)
+    signals = research_preview.breakout_signals(frame, as_of=index[-1])
+    assert bool(signals.iloc[-1]) == (research_preview.preview(frame, as_of=index[-1])['status'] == 'TECHNICAL CHECKS MET')
+    for end in (20, 50, 69):
+        prefix = research_preview.breakout_signals(frame.iloc[:end], as_of=index[end-1])
+        pd.testing.assert_series_equal(prefix, signals.iloc[:end])
 
 
 def test_index_preview_is_unverified_and_never_produces_buy(tmp_path, monkeypatch):
@@ -24,6 +45,37 @@ def test_index_preview_is_unverified_and_never_produces_buy(tmp_path, monkeypatc
     data = client.get('/api/v1/research/index-preview?index_code=nifty50').json()
     assert data['research_only'] and data['items'][0]['status'] == 'TECHNICAL CHECKS MET'
     assert data['items'][0]['score'] == 4 and data['items'][0]['recommendation'] == 'NO TRADE'
+    single = client.get('/api/v1/research/index-preview', params={'index_code': 'nifty50', 'symbol': 'ABC'}).json()
+    assert len(single['items']) == 1 and single['items'][0]['name'] == 'Example'
+    assert single['items'][0]['industry'] == 'Industry'
+    assert client.get('/api/v1/research/index-preview', params={'index_code': 'nifty50', 'symbol': 'UNKNOWN'}).json()['items'] == []
+    assert len(data['items'][0]['validation_blockers']) == 5
+    assert any('Entry, stop, target' in reason for reason in data['items'][0]['validation_blockers'])
     assert data['items'][0]['price_date'] == '2024-02-29'
+    assert data['items'][0]['observations']['average_volume_20'] == 1050
+    assert data['items'][0]['observations']['atr_14'] > 0
+    checks = data['items'][0]['checks']
+    assert checks[0]['values']['close'] == 112.2 and checks[0]['values']['ema_20'] > checks[0]['values']['ema_50']
+    assert checks[1]['values']['rsi'] >= 50 and checks[2]['values']['relative_volume'] == 2
+    assert checks[3]['values']['prior_high'] < checks[3]['values']['close']
+    history = client.get('/api/v1/research/price-history', params={'index_code': 'nifty50', 'symbol': 'ABC'}).json()
+    assert history['status'] == 'available' and history['research_only'] is True
+    assert len(history['candles']) == 60 and history['candles'][-1]['close'] == 112.2
+    assert history['candles'][18]['ema_20'] is None and history['candles'][19]['ema_20'] is not None
+    assert history['candles'][-1]['sma_200'] is None
+    assert client.get('/api/v1/research/price-history', params={'index_code': 'nifty50', 'symbol': 'UNKNOWN'}).status_code == 404
+    with engine.begin() as conn:
+        benchmark = conn.execute(main.benchmark_runs.insert().values(symbol='NSE:NIFTY 50', instrument_token=999, requested_from=date(2024,1,1), requested_to=date(2024,3,1), source='kite', status='complete', candle_count=60)).inserted_primary_key[0]
+        for n in range(60):
+            day = date(2024,1,1) + timedelta(days=n)
+            close = 200 + n * .1
+            conn.execute(main.benchmark_prices.insert().values(run_id=benchmark, candle_date=day, source_timestamp=datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc), open=close, high=close+.2, low=close-.2, close=close, volume=0))
+    compared = client.get('/api/v1/research/index-preview', params={'index_code':'nifty50', 'symbol':'ABC'}).json()['items'][0]
+    assert compared['benchmark_status'] == 'calculated_unverified' and compared['relative_return'] > 0
+    assert compared['benchmark_run_id'] == benchmark and compared['recommendation'] == 'NO TRADE'
+    with engine.begin() as conn:
+        conn.execute(main.benchmark_prices.delete().where(main.benchmark_prices.c.run_id == benchmark, main.benchmark_prices.c.candle_date == date(2024,2,20)))
+    compared = client.get('/api/v1/research/index-preview', params={'index_code':'nifty50', 'symbol':'ABC'}).json()['items'][0]
+    assert compared['benchmark_status'] == 'insufficient_aligned_data' and compared['relative_return'] is None
     assert client.get('/api/v1/research/index-preview?index_code=other').status_code == 422
     engine.dispose()

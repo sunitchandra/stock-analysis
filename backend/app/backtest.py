@@ -58,8 +58,56 @@ def simulate(candles: pd.DataFrame, signals: pd.Series, *, as_of: pd.Timestamp, 
         if exit_price is not None:
             exit_price *= 1 - config.slippage_fraction
             net = exit_price * (1 - config.one_way_cost_fraction) - position['entry'] * (1 + config.one_way_cost_fraction)
-            trades.append({'entry_time': position['entry_time'], 'exit_time': frame.index[i], 'entry': position['entry'], 'exit': exit_price, 'net_pnl': net, 'reason': reason})
+            trades.append({'entry_time': position['entry_time'], 'exit_time': frame.index[i], 'entry': position['entry'], 'exit': exit_price, 'net_pnl': net, 'holding_bars': i - position['entry_index'] + 1, 'reason': reason})
             position = None
     if position is not None:
         trades.append({'entry_time': position['entry_time'], 'exit_time': None, 'entry': position['entry'], 'exit': None, 'net_pnl': None, 'reason': 'open'})
     return trades
+
+
+def summarize_trades(trades: list[dict]) -> dict:
+    """Per-share closed-trade statistics; not portfolio return or profitability proof."""
+    closed = [float(trade['net_pnl']) for trade in trades if trade.get('net_pnl') is not None]
+    if any(not math.isfinite(value) for value in closed):
+        raise ValueError('Non-finite trade result')
+    gains = [value for value in closed if value > 0]
+    losses = [value for value in closed if value < 0]
+    total_gains, total_losses = sum(gains), -sum(losses)
+    count = len(closed)
+    holding = [trade.get('holding_bars') for trade in trades if trade.get('net_pnl') is not None]
+    if any(value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 1) for value in holding):
+        raise ValueError('Invalid holding period')
+    known_holding = [value for value in holding if value is not None]
+    return {
+        'closed_trades': count,
+        'open_trades': sum(trade.get('net_pnl') is None for trade in trades),
+        'win_rate': len(gains) / count if count else None,
+        'average_win_per_share': total_gains / len(gains) if gains else None,
+        'average_loss_per_share': -total_losses / len(losses) if losses else None,
+        'expectancy_per_share': sum(closed) / count if count else None,
+        'profit_factor': total_gains / total_losses if total_losses else None,
+        'average_holding_bars': sum(known_holding) / len(known_holding) if known_holding else None,
+    }
+
+
+def chronological_segments(candles: pd.DataFrame, signals: pd.Series, *, train_end: pd.Timestamp, validation_end: pd.Timestamp, as_of: pd.Timestamp, config: SimulationConfig) -> dict:
+    """Run independent chronological segments; open positions do not cross boundaries.
+
+    Signals must themselves be causal, and parameter selection must not use test
+    results. These properties cannot be proven from a supplied boolean series.
+    """
+    validate_candles(candles, as_of=as_of)
+    if not signals.index.equals(candles.index):
+        raise ValueError('Signals must align with candles')
+    train_end, validation_end = pd.Timestamp(train_end), pd.Timestamp(validation_end)
+    if train_end.tz is None or validation_end.tz is None or not candles.index[0] <= train_end < validation_end < candles.index[-1]:
+        raise ValueError('Chronological boundaries must be timezone-aware and within the data')
+    masks = {'train': candles.index <= train_end, 'validation': (candles.index > train_end) & (candles.index <= validation_end), 'test': candles.index > validation_end}
+    result = {}
+    for label, mask in masks.items():
+        subset = candles.loc[mask]
+        if subset.empty:
+            raise ValueError('Each chronological segment requires at least one bar')
+        trades = simulate(subset, signals.loc[mask], as_of=as_of, config=config)
+        result[label] = {'trades': trades, 'summary': summarize_trades(trades)}
+    return result

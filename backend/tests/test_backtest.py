@@ -1,6 +1,6 @@
 import pandas as pd
 import pytest
-from app.backtest import SimulationConfig, simulate
+from app.backtest import SimulationConfig, simulate, summarize_trades, chronological_segments
 
 
 def frame():
@@ -23,3 +23,21 @@ def test_no_future_signal_execution_and_reject_unaligned_signals():
     assert simulate(candles, pd.Series([False, False, True], index=candles.index), as_of=candles.index[-1], config=config) == []
     with pytest.raises(ValueError):
         simulate(candles, pd.Series([True]), as_of=candles.index[-1], config=config)
+
+
+def test_trade_summary_excludes_open_positions_and_handles_no_losses():
+    summary = summarize_trades([{'net_pnl': 10, 'holding_bars': 3}, {'net_pnl': -5, 'holding_bars': 1}, {'net_pnl': None}])
+    assert summary['closed_trades'] == 2 and summary['open_trades'] == 1
+    assert summary['win_rate'] == .5 and summary['expectancy_per_share'] == 2.5 and summary['profit_factor'] == 2
+    assert summary['average_holding_bars'] == 2
+    assert summarize_trades([{'net_pnl': 10}])['profit_factor'] is None
+
+
+def test_chronological_splits_do_not_execute_prior_segment_signal():
+    candles = frame()
+    signals = pd.Series([True, True, False], index=candles.index)
+    config = SimulationConfig(.05, .10, .001, .001, 5)
+    parts = chronological_segments(candles, signals, train_end=candles.index[0], validation_end=candles.index[1], as_of=candles.index[-1], config=config)
+    assert all(part['summary']['closed_trades'] == 0 for part in parts.values())
+    with pytest.raises(ValueError):
+        chronological_segments(candles, signals, train_end=candles.index[1], validation_end=candles.index[0], as_of=candles.index[-1], config=config)

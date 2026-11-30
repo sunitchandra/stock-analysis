@@ -33,6 +33,19 @@ def relative_returns(stock: pd.DataFrame, benchmark: pd.DataFrame, *, as_of: pd.
     return result
 
 
+def benchmark_observation(stock: pd.DataFrame, benchmark: pd.DataFrame | None, *, as_of: pd.Timestamp, lookback: int = 20) -> dict:
+    """Summarize aligned returns, or report missing benchmark data without filling it."""
+    _positive_integer(lookback, 'lookback')
+    if benchmark is None or benchmark.empty:
+        validate_candles(stock, as_of=as_of)
+        return {'status': 'unavailable', 'relative_return': None, 'lookback': lookback}
+    result = relative_returns(stock, benchmark, as_of=as_of, lookback=lookback)
+    value = result['relative_return'].iloc[-1]
+    if pd.isna(value):
+        return {'status': 'insufficient_aligned_data', 'relative_return': None, 'lookback': lookback}
+    return {'status': 'calculated_unverified', 'relative_return': float(value), 'lookback': lookback}
+
+
 def confirmed_structure(candles: pd.DataFrame, *, as_of: pd.Timestamp, left_bars: int = 2, right_bars: int = 2) -> pd.DataFrame:
     """Report strictly defined swing points only when their right-hand bars exist.
 

@@ -47,6 +47,8 @@ portfolio_snapshots = Table("portfolio_snapshots", metadata, Column("id", Intege
 funds_snapshots = Table("funds_snapshots", metadata, Column("id", Integer, primary_key=True), Column("retrieved_at", DateTime(timezone=True), nullable=False), Column("source", String(32), nullable=False), Column("figures", JSON, nullable=False))
 history_runs = Table("history_runs", metadata, Column("id", Integer, primary_key=True), Column("universe_member_id", Integer, ForeignKey("universe_members.id"), nullable=False), Column("symbol", String(80), nullable=False), Column("isin", String(12), nullable=False), Column("instrument_token", BigInteger, nullable=False), Column("interval", String(16), nullable=False), Column("requested_from", Date, nullable=False), Column("requested_to", Date, nullable=False), Column("source", String(32), nullable=False), Column("adjustment_basis", String(80), nullable=False), Column("status", String(24), nullable=False), Column("error", String(500), nullable=True), Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()), Column("completed_at", DateTime(timezone=True), nullable=True), Column("candle_count", Integer, nullable=False, server_default="0"))
 historical_prices = Table("historical_prices", metadata, Column("id", Integer, primary_key=True), Column("run_id", Integer, ForeignKey("history_runs.id"), nullable=False, index=True), Column("candle_date", Date, nullable=False), Column("source_timestamp", DateTime(timezone=True), nullable=False), Column("open", Numeric(24, 8), nullable=False), Column("high", Numeric(24, 8), nullable=False), Column("low", Numeric(24, 8), nullable=False), Column("close", Numeric(24, 8), nullable=False), Column("volume", BigInteger, nullable=False), UniqueConstraint("run_id", "candle_date"))
+benchmark_runs = Table('benchmark_runs', metadata, Column('id', Integer, primary_key=True), Column('symbol', String(80), nullable=False), Column('instrument_token', BigInteger, nullable=False), Column('requested_from', Date, nullable=False), Column('requested_to', Date, nullable=False), Column('source', String(32), nullable=False), Column('status', String(24), nullable=False), Column('created_at', DateTime(timezone=True), nullable=False, server_default=func.now()), Column('completed_at', DateTime(timezone=True)), Column('candle_count', Integer, nullable=False, server_default='0'), Column('error', String(500)))
+benchmark_prices = Table('benchmark_prices', metadata, Column('id', Integer, primary_key=True), Column('run_id', Integer, ForeignKey('benchmark_runs.id'), nullable=False, index=True), Column('candle_date', Date, nullable=False), Column('source_timestamp', DateTime(timezone=True), nullable=False), Column('open', Numeric(24,8), nullable=False), Column('high', Numeric(24,8), nullable=False), Column('low', Numeric(24,8), nullable=False), Column('close', Numeric(24,8), nullable=False), Column('volume', BigInteger, nullable=False), UniqueConstraint('run_id','candle_date'))
 reference_imports = Table("reference_imports", metadata, Column("id", Integer, primary_key=True), Column("kind", String(32), nullable=False), Column("source_url", String(500), nullable=False), Column("sha256", String(64), nullable=False), Column("imported_at", DateTime(timezone=True), nullable=False, server_default=func.now()), Column("row_count", Integer, nullable=False))
 security_reference = Table("security_reference", metadata, Column("id", Integer, primary_key=True), Column("import_id", Integer, ForeignKey("reference_imports.id"), nullable=False, index=True), Column("symbol", String(80), nullable=False), Column("isin", String(12), nullable=False), Column("series", String(20), nullable=False), Column("name", String(255), nullable=False))
 symbol_changes = Table("symbol_changes", metadata, Column("id", Integer, primary_key=True), Column("import_id", Integer, ForeignKey("reference_imports.id"), nullable=False, index=True), Column("old_symbol", String(80), nullable=False), Column("new_symbol", String(80), nullable=False), Column("name", String(255), nullable=False), Column("effective_date", Date, nullable=False))
@@ -69,6 +71,11 @@ class HistoryRequest(BaseModel):
     end_date: date
     index_code: str = "nifty50"
     reuse_existing: bool = False
+
+
+class BenchmarkRequest(BaseModel):
+    start_date: date
+    end_date: date
 
 
 class ReferenceImport(BaseModel):
@@ -385,19 +392,30 @@ def daily_coverage(index_code: str = "nifty50") -> dict:
 
 
 @app.get('/api/v1/research/index-preview', dependencies=[Depends(authenticated)])
-def index_research_preview(index_code: str = 'nifty50') -> dict:
+def index_research_preview(index_code: str = 'nifty50', symbol: str = Query(default='', max_length=80)) -> dict:
     """Unverified technical research only; no actionable recommendations."""
     if index_code not in nifty.INDICES:
         raise HTTPException(422, 'Unknown index')
     import pandas as pd
-    from app import research_preview
+    from app import research_preview, research_features
     today = datetime.now(historical.IST).date()
     result = []
     with engine.connect() as connection:
+        benchmark_run = connection.execute(select(benchmark_runs).order_by(benchmark_runs.c.id.desc()).limit(1)).mappings().first()
+        benchmark_frame = None
+        if benchmark_run and benchmark_run['status'] == 'complete':
+            benchmark_rows = connection.execute(select(benchmark_prices.c.candle_date, benchmark_prices.c.open, benchmark_prices.c.high, benchmark_prices.c.low, benchmark_prices.c.close, benchmark_prices.c.volume).where(benchmark_prices.c.run_id == benchmark_run['id'], benchmark_prices.c.candle_date < today).order_by(benchmark_prices.c.candle_date)).mappings().all()
+            if benchmark_rows:
+                benchmark_index = pd.DatetimeIndex([datetime.combine(row['candle_date'] + timedelta(days=1), time.min, tzinfo=historical.IST) for row in benchmark_rows])
+                benchmark_frame = pd.DataFrame([{key: row[key] for key in ('open','high','low','close','volume')} for row in benchmark_rows], index=benchmark_index)
+                benchmark_frame['is_complete'] = True
         snapshot_id = connection.scalar(select(func.max(universe_snapshots.c.id)).where(universe_snapshots.c.index_code == index_code))
-        members = connection.execute(select(universe_members.c.symbol, universe_members.c.isin, universe_members.c.series, instruments.c.instrument_token).select_from(universe_members.outerjoin(instruments, universe_members.c.instrument_id == instruments.c.id)).where(universe_members.c.snapshot_id == snapshot_id).order_by(universe_members.c.symbol)).mappings().all()
+        query = select(universe_members.c.symbol, universe_members.c.name, universe_members.c.industry, universe_members.c.isin, universe_members.c.series, instruments.c.instrument_token).select_from(universe_members.outerjoin(instruments, universe_members.c.instrument_id == instruments.c.id)).where(universe_members.c.snapshot_id == snapshot_id)
+        if symbol:
+            query = query.where(universe_members.c.symbol == symbol)
+        members = connection.execute(query.order_by(universe_members.c.symbol)).mappings().all()
         for member in members:
-            item = {'symbol': member['symbol'], 'isin': member['isin'], 'recommendation': 'NO TRADE', 'status': 'NO HISTORY', 'score': None, 'checks': [], 'price': None, 'price_date': None, 'run_id': None, 'reason': 'No completed matching history.'}
+            item = {'symbol': member['symbol'], 'name': member['name'], 'industry': member['industry'], 'isin': member['isin'], 'recommendation': 'NO TRADE', 'status': 'NO HISTORY', 'score': None, 'checks': [], 'price': None, 'price_date': None, 'run_id': None, 'benchmark_status': 'unavailable', 'reason': 'No completed matching history.'}
             run = connection.execute(select(history_runs).where(history_runs.c.isin == member['isin'], history_runs.c.interval == 'day').order_by(history_runs.c.id.desc()).limit(1)).mappings().first()
             if run and run['status'] == 'complete' and member['series'] == 'EQ' and run['symbol'] == member['symbol'] and run['instrument_token'] == member['instrument_token']:
                 rows = connection.execute(select(historical_prices.c.candle_date, historical_prices.c.open, historical_prices.c.high, historical_prices.c.low, historical_prices.c.close, historical_prices.c.volume).where(historical_prices.c.run_id == run['id'], historical_prices.c.candle_date < today).order_by(historical_prices.c.candle_date)).mappings().all()
@@ -408,13 +426,88 @@ def index_research_preview(index_code: str = 'nifty50') -> dict:
                     frame['is_complete'] = True
                     try:
                         item.update(research_preview.preview(frame, as_of=pd.Timestamp(datetime.now(timezone.utc))))
-                        item.update({'price': float(rows[-1]['close']), 'price_date': rows[-1]['candle_date'], 'run_id': run['id'], 'reason': 'Research preview only; data, liquidity, market and sector checks remain unverified.'})
+                        item.update({'price': float(rows[-1]['close']), 'price_date': rows[-1]['candle_date'], 'price_age_calendar_days': (today - rows[-1]['candle_date']).days, 'run_id': run['id'], 'reason': 'Research preview only; data, liquidity, market and sector checks remain unverified.'})
+                        try:
+                            comparison = research_features.benchmark_observation(frame, benchmark_frame, as_of=pd.Timestamp(datetime.now(timezone.utc)))
+                            item.update({'benchmark_status': comparison['status'], 'relative_return': comparison['relative_return'], 'benchmark_lookback': comparison['lookback'], 'benchmark_run_id': benchmark_run['id'] if benchmark_frame is not None else None})
+                        except (ValueError, ArithmeticError, TypeError, OverflowError):
+                            item.update({'benchmark_status': 'invalid_data', 'relative_return': None})
                     except (ValueError, ArithmeticError, TypeError, OverflowError):
                         item.update({'status': 'INVALID DATA', 'reason': 'Saved candles failed validation.'})
             elif run:
                 item.update({'status': 'REVIEW REQUIRED', 'run_id': run['id'], 'reason': 'Latest retrieval failed or its security mapping differs from the selected index.'})
+            item['validation_blockers'] = research_preview.validation_blockers(item['status'])
             result.append(item)
     return {'index_code': index_code, 'snapshot_available': snapshot_id is not None, 'research_only': True, 'strategy_version': 'swing-breakout-preview-1', 'items': result}
+
+
+@app.get('/api/v1/research/benchmark', dependencies=[Depends(authenticated)])
+def benchmark_status() -> dict:
+    with engine.connect() as connection:
+        row = connection.execute(select(benchmark_runs).order_by(benchmark_runs.c.id.desc()).limit(1)).mappings().first()
+    return {'latest_run': dict(row) if row else None}
+
+
+@app.post('/api/v1/research/benchmark/refresh', dependencies=[Depends(check_origin), Depends(authenticated)])
+def refresh_benchmark(payload: BenchmarkRequest) -> dict:
+    today = datetime.now(historical.IST).date()
+    try:
+        latest_end = payload.start_date.replace(year=payload.start_date.year + 10)
+    except ValueError:
+        latest_end = payload.start_date.replace(year=payload.start_date.year + 10, day=28)
+    if payload.start_date > payload.end_date or payload.end_date >= today or payload.end_date > latest_end:
+        raise HTTPException(422, 'Select a period of at most 10 years ending before today in IST')
+    token = kite.resolve_nifty50_token()
+    with engine.begin() as connection:
+        run_id = connection.execute(benchmark_runs.insert().values(symbol='NSE:NIFTY 50', instrument_token=token, requested_from=payload.start_date, requested_to=payload.end_date, source='kite', status='running')).inserted_primary_key[0]
+    try:
+        rows = historical.fetch_daily(token, payload.start_date, payload.end_date)
+        with engine.begin() as connection:
+            for start in range(0, len(rows), 500):
+                connection.execute(benchmark_prices.insert(), [{**row, 'run_id':run_id} for row in rows[start:start+500]])
+            connection.execute(benchmark_runs.update().where(benchmark_runs.c.id == run_id).values(status='complete' if rows else 'no_data', completed_at=func.now(), candle_count=len(rows)))
+    except HTTPException as exc:
+        with engine.begin() as connection:
+            connection.execute(benchmark_runs.update().where(benchmark_runs.c.id == run_id).values(status='failed', error=str(exc.detail)[:500], completed_at=func.now()))
+        raise
+    return {'run_id':run_id, 'status':'complete' if rows else 'no_data', 'candle_count':len(rows), 'verified':False}
+
+
+@app.get('/api/v1/research/price-history', dependencies=[Depends(authenticated)])
+def research_price_history(index_code: str = 'nifty50', symbol: str = Query(min_length=1, max_length=80)) -> dict:
+    """Return one saved daily run and calculated averages for research only."""
+    if index_code not in nifty.INDICES:
+        raise HTTPException(422, 'Unknown index')
+    import math
+    import pandas as pd
+    from app.indicators import calculate_indicators
+    today = datetime.now(historical.IST).date()
+    with engine.connect() as connection:
+        snapshot = connection.scalar(select(func.max(universe_snapshots.c.id)).where(universe_snapshots.c.index_code == index_code))
+        member = connection.execute(select(universe_members.c.symbol, universe_members.c.isin, universe_members.c.series, instruments.c.instrument_token).select_from(universe_members.outerjoin(instruments, universe_members.c.instrument_id == instruments.c.id)).where(universe_members.c.snapshot_id == snapshot, universe_members.c.symbol == symbol)).mappings().first()
+        if not member:
+            raise HTTPException(404, 'Stock is not in the selected current index snapshot')
+        run = connection.execute(select(history_runs).where(history_runs.c.isin == member['isin'], history_runs.c.interval == 'day').order_by(history_runs.c.id.desc()).limit(1)).mappings().first()
+        if not run or run['status'] != 'complete' or member['series'] != 'EQ' or run['symbol'] != member['symbol'] or run['instrument_token'] != member['instrument_token']:
+            return {'symbol': symbol, 'index_code': index_code, 'status': 'unavailable', 'candles': [], 'research_only': True}
+        rows = connection.execute(select(historical_prices.c.candle_date, historical_prices.c.open, historical_prices.c.high, historical_prices.c.low, historical_prices.c.close, historical_prices.c.volume).where(historical_prices.c.run_id == run['id'], historical_prices.c.candle_date < today).order_by(historical_prices.c.candle_date)).mappings().all()
+    if not rows:
+        return {'symbol': symbol, 'index_code': index_code, 'status': 'unavailable', 'candles': [], 'research_only': True}
+    index = pd.DatetimeIndex([datetime.combine(row['candle_date'] + timedelta(days=1), time.min, tzinfo=historical.IST) for row in rows])
+    frame = pd.DataFrame([{key: row[key] for key in ('open', 'high', 'low', 'close', 'volume')} for row in rows], index=index)
+    frame['is_complete'] = True
+    try:
+        indicators = calculate_indicators(frame, as_of=pd.Timestamp(datetime.now(timezone.utc)))
+    except (ValueError, ArithmeticError, TypeError, OverflowError) as exc:
+        raise HTTPException(422, 'Saved candles failed validation') from exc
+    candles = []
+    for i, row in enumerate(rows):
+        values = indicators.iloc[i]
+        def finite(name):
+            value = float(values[name])
+            return value if math.isfinite(value) else None
+        candles.append({'date': row['candle_date'], 'open': float(row['open']), 'high': float(row['high']), 'low': float(row['low']), 'close': float(row['close']), 'volume': row['volume'], 'ema_20': finite('ema_fast'), 'ema_50': finite('ema_slow'), 'sma_200': finite('sma_long')})
+    return {'symbol': symbol, 'isin': member['isin'], 'index_code': index_code, 'status': 'available', 'run_id': run['id'], 'source': run['source'], 'adjustment_basis': run['adjustment_basis'], 'research_only': True, 'candles': candles}
 
 
 @app.get("/api/v1/history/daily/summary", dependencies=[Depends(authenticated)])
