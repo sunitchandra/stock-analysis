@@ -66,6 +66,8 @@ class HistoryRequest(BaseModel):
     symbol: str = Field(min_length=1, max_length=80)
     start_date: date
     end_date: date
+    index_code: str = "nifty50"
+    reuse_existing: bool = False
 
 
 class ReferenceImport(BaseModel):
@@ -295,6 +297,8 @@ def import_index(index_code: str, payload: ReferenceImport) -> dict:
 
 @app.post("/api/v1/history/daily/ingest", dependencies=[Depends(check_origin), Depends(authenticated)])
 def ingest_daily(payload: HistoryRequest) -> dict:
+    if payload.index_code not in nifty.INDICES:
+        raise HTTPException(422, "Unknown index")
     today_ist = datetime.now(historical.IST).date()
     if payload.start_date > payload.end_date or payload.end_date >= today_ist:
         raise HTTPException(422, "Select a period of at most 10 years ending before today in IST")
@@ -305,10 +309,10 @@ def ingest_daily(payload: HistoryRequest) -> dict:
     if payload.end_date > max_end:
         raise HTTPException(422, "Select a period of at most 10 years ending before today in IST")
     with engine.begin() as connection:
-        snapshot_id = connection.scalar(select(func.max(universe_snapshots.c.id)).where(universe_snapshots.c.index_code == "nifty50"))
-        row = connection.execute(select(universe_members.c.id, universe_members.c.symbol, universe_members.c.isin, instruments.c.instrument_token).select_from(universe_members.join(instruments, universe_members.c.instrument_id == instruments.c.id)).where(universe_members.c.snapshot_id == snapshot_id, universe_members.c.symbol == payload.symbol)).mappings().first()
+        snapshot_id = connection.scalar(select(func.max(universe_snapshots.c.id)).where(universe_snapshots.c.index_code == payload.index_code))
+        row = connection.execute(select(universe_members.c.id, universe_members.c.symbol, universe_members.c.isin, universe_members.c.series, instruments.c.instrument_token).select_from(universe_members.join(instruments, universe_members.c.instrument_id == instruments.c.id)).where(universe_members.c.snapshot_id == snapshot_id, universe_members.c.symbol == payload.symbol, universe_members.c.series == "EQ")).mappings().first()
         if not row:
-            raise HTTPException(404, "Current NIFTY 50 symbol is unavailable or unmatched")
+            raise HTTPException(404, "Current index symbol is unavailable, unmatched, or not an eligible EQ listing")
         reference_id = connection.scalar(select(func.max(reference_imports.c.id)).where(reference_imports.c.kind == "securities"))
         if reference_id:
             current = connection.execute(select(security_reference.c.symbol).where(security_reference.c.import_id == reference_id, security_reference.c.isin == row["isin"], security_reference.c.series == "EQ")).scalars().all()
@@ -316,6 +320,10 @@ def ingest_daily(payload: HistoryRequest) -> dict:
             latest_token = connection.scalar(select(instruments.c.instrument_token).where(instruments.c.snapshot_id == latest_instruments_id, instruments.c.exchange == "NSE", instruments.c.symbol == row["symbol"]))
             if len(current) != 1 or current[0] != row["symbol"] or latest_token != row["instrument_token"]:
                 raise HTTPException(409, "Security mapping differs from the current reference; review and update the index snapshot")
+        if payload.reuse_existing:
+            existing = connection.execute(select(history_runs.c.id, history_runs.c.candle_count).select_from(history_runs.join(universe_members, history_runs.c.universe_member_id == universe_members.c.id)).where(history_runs.c.isin == row["isin"], history_runs.c.symbol == row["symbol"], history_runs.c.instrument_token == row["instrument_token"], universe_members.c.series == row["series"], history_runs.c.source == "kite", history_runs.c.interval == "day", history_runs.c.status == "complete", history_runs.c.requested_from <= payload.start_date, history_runs.c.requested_to >= payload.end_date).order_by(history_runs.c.id.desc()).limit(1)).mappings().first()
+            if existing:
+                return {"run_id": existing["id"], "candle_count": existing["candle_count"], "status": "complete", "reused": True, "analysis_ready": False}
         run_id = connection.execute(history_runs.insert().values(universe_member_id=row["id"], symbol=row["symbol"], isin=row["isin"], instrument_token=row["instrument_token"], interval="day", requested_from=payload.start_date, requested_to=payload.end_date, source="kite", adjustment_basis="provider_adjusted_unverified", status="running")).inserted_primary_key[0]
     try:
         candles = historical.fetch_daily(row["instrument_token"], payload.start_date, payload.end_date)
@@ -327,24 +335,68 @@ def ingest_daily(payload: HistoryRequest) -> dict:
         with engine.begin() as connection:
             connection.execute(history_runs.update().where(history_runs.c.id == run_id).values(status="failed", error=str(exc.detail)[:500], completed_at=func.now()))
         raise
-    return {"run_id": run_id, "candle_count": len(candles), "status": "complete" if candles else "no_data", "analysis_ready": False}
+    return {"run_id": run_id, "candle_count": len(candles), "status": "complete" if candles else "no_data", "reused": False, "analysis_ready": False}
 
 
 @app.get("/api/v1/history/daily/coverage", dependencies=[Depends(authenticated)])
-def daily_coverage() -> dict:
+def daily_coverage(index_code: str = "nifty50") -> dict:
+    if index_code not in nifty.INDICES:
+        raise HTTPException(422, "Unknown index")
     with engine.connect() as connection:
-        snapshot_id = connection.scalar(select(func.max(universe_snapshots.c.id)).where(universe_snapshots.c.index_code == "nifty50"))
-        members = connection.execute(select(universe_members.c.symbol, universe_members.c.isin, universe_members.c.instrument_id).where(universe_members.c.snapshot_id == snapshot_id).order_by(universe_members.c.symbol)).mappings().all()
+        snapshot_id = connection.scalar(select(func.max(universe_snapshots.c.id)).where(universe_snapshots.c.index_code == index_code))
+        members = connection.execute(select(universe_members.c.symbol, universe_members.c.isin, universe_members.c.series, universe_members.c.instrument_id, instruments.c.instrument_token).select_from(universe_members.outerjoin(instruments, universe_members.c.instrument_id == instruments.c.id)).where(universe_members.c.snapshot_id == snapshot_id).order_by(universe_members.c.symbol)).mappings().all()
         output = []
         for member in members:
             run = connection.execute(select(history_runs).where(history_runs.c.isin == member["isin"], history_runs.c.interval == "day").order_by(history_runs.c.id.desc()).limit(1)).mappings().first()
-            entry = {"symbol": member["symbol"], "isin": member["isin"], "mapped": member["instrument_id"] is not None, "latest_run": None}
+            entry = {"symbol": member["symbol"], "isin": member["isin"], "mapped": member["series"] == "EQ" and member["instrument_id"] is not None, "latest_run": None}
             if run:
                 dates = list(connection.scalars(select(historical_prices.c.candle_date).where(historical_prices.c.run_id == run["id"]).order_by(historical_prices.c.candle_date)).all())
                 candidates = historical.candidate_weekday_gaps(run["requested_from"], run["requested_to"], set(dates)) if run["status"] in {"complete", "no_data"} else []
-                entry["latest_run"] = {"id": run["id"], "status": run["status"], "requested_from": run["requested_from"], "requested_to": run["requested_to"], "first_candle": dates[0] if dates else None, "last_candle": dates[-1] if dates else None, "candle_count": run["candle_count"], "retrieved_at": run["completed_at"], "source": run["source"], "adjustment_basis": run["adjustment_basis"], "candidate_weekday_count": len(candidates), "candidate_weekdays": candidates[:30], "error": run["error"], "analysis_ready": False}
+                run_series = connection.scalar(select(universe_members.c.series).where(universe_members.c.id == run["universe_member_id"]))
+                entry["latest_run"] = {"id": run["id"], "status": run["status"], "requested_from": run["requested_from"], "requested_to": run["requested_to"], "first_candle": dates[0] if dates else None, "last_candle": dates[-1] if dates else None, "candle_count": run["candle_count"], "retrieved_at": run["completed_at"], "source": run["source"], "adjustment_basis": run["adjustment_basis"], "candidate_weekday_count": len(candidates), "candidate_weekdays": candidates[:30], "error": run["error"], "identity_differs": run["symbol"] != member["symbol"] or run_series != member["series"] or run["instrument_token"] != member["instrument_token"], "analysis_ready": False}
             output.append(entry)
-    return {"universe": "current_nifty50", "calendar_status": "unverified", "coverage": output}
+    return {"universe": f"current_{index_code}", "snapshot_available": snapshot_id is not None, "calendar_status": "unverified", "coverage": output}
+
+
+@app.get("/api/v1/history/daily/summary", dependencies=[Depends(authenticated)])
+def history_summary() -> dict:
+    """Count distinct current constituents by their latest retrieval, across indices."""
+    with engine.connect() as connection:
+        snapshots = select(func.max(universe_snapshots.c.id)).group_by(universe_snapshots.c.index_code)
+        isins = select(universe_members.c.isin).where(universe_members.c.snapshot_id.in_(snapshots)).distinct()
+        latest = select(history_runs.c.isin, func.max(history_runs.c.id).label("run_id")).where(history_runs.c.interval == "day", history_runs.c.isin.in_(isins)).group_by(history_runs.c.isin).subquery()
+        count = connection.scalar(select(func.count()).select_from(history_runs.join(latest, history_runs.c.id == latest.c.run_id)).where(history_runs.c.status == "complete"))
+    return {"completed_stock_count": count, "analysis_ready": False}
+
+
+@app.get("/api/v1/history/daily/{run_id}/review", dependencies=[Depends(authenticated)])
+def review_history(run_id: int) -> dict:
+    """Read-only evidence for one retrieval; this is not an eligibility approval."""
+    with engine.connect() as connection:
+        run = connection.execute(select(history_runs).where(history_runs.c.id == run_id)).mappings().first()
+        if not run:
+            raise HTTPException(404, "Historical retrieval not found")
+        member = connection.execute(select(universe_members).where(universe_members.c.id == run["universe_member_id"])).mappings().one()
+        candles = connection.execute(select(historical_prices.c.candle_date, historical_prices.c.open, historical_prices.c.close, historical_prices.c.volume).where(historical_prices.c.run_id == run_id).order_by(historical_prices.c.candle_date)).mappings().all()
+        imports = {}
+        for kind in ("securities", "symbol_changes", "corporate_actions"):
+            imports[kind] = connection.execute(select(reference_imports.c.id, reference_imports.c.imported_at, reference_imports.c.sha256).where(reference_imports.c.kind == kind).order_by(reference_imports.c.id.desc()).limit(1)).mappings().first()
+        securities = connection.execute(select(security_reference.c.symbol, security_reference.c.series).where(security_reference.c.import_id == imports["securities"]["id"], security_reference.c.isin == run["isin"])).mappings().all() if imports["securities"] else []
+        changes = connection.execute(select(symbol_changes.c.old_symbol, symbol_changes.c.new_symbol, symbol_changes.c.effective_date).where(symbol_changes.c.import_id == imports["symbol_changes"]["id"], (symbol_changes.c.old_symbol == run["symbol"]) | (symbol_changes.c.new_symbol == run["symbol"])).order_by(symbol_changes.c.effective_date.desc())).mappings().all() if imports["symbol_changes"] else []
+        actions = connection.execute(select(corporate_actions.c.ex_date, corporate_actions.c.purpose).where(corporate_actions.c.import_id == imports["corporate_actions"]["id"], corporate_actions.c.symbol == run["symbol"], corporate_actions.c.series == member["series"], corporate_actions.c.ex_date >= run["requested_from"], corporate_actions.c.ex_date <= run["requested_to"]).order_by(corporate_actions.c.ex_date.desc())).mappings().all() if imports["corporate_actions"] else []
+    discontinuities = historical.review_price_discontinuities(candles)
+    comparison = "reference_unavailable" if not imports["securities"] else "no_match" if not securities else "ambiguous" if len(securities) > 1 else "matched" if securities[0]["symbol"] == run["symbol"] and securities[0]["series"] == member["series"] else "different"
+    return {
+        "run_id": run_id, "symbol": run["symbol"], "isin": run["isin"], "series": member["series"],
+        "status": run["status"], "source": run["source"], "adjustment_basis": run["adjustment_basis"],
+        "analysis_ready": False, "reference_imports": {kind: dict(row) if row else None for kind, row in imports.items()},
+        "identity_comparison": comparison, "reference_securities": [dict(row) for row in securities],
+        "symbol_change_count": len(changes), "symbol_changes": [dict(row) for row in changes[:20]],
+        "corporate_action_count": len(actions), "corporate_actions": [{**dict(row), "possible_category": action_review.possible_category(row["purpose"])} for row in actions[:20]],
+        "large_open_change_threshold": 0.20, "large_open_change_count": len(discontinuities["large_open_changes"]), "large_open_changes": discontinuities["large_open_changes"][:20],
+        "zero_volume_count": len(discontinuities["zero_volume_dates"]), "zero_volume_dates": discontinuities["zero_volume_dates"][:20],
+        "stored_candle_count": len(candles), "recorded_candle_count": run["candle_count"],
+    }
 
 
 @app.post("/api/v1/reference/{kind}/import", dependencies=[Depends(check_origin), Depends(authenticated)])

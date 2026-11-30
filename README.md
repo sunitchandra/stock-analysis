@@ -9,7 +9,7 @@ Personal, local, recommendation-only Indian equity research platform. This repos
 
 Copy `.env.example` to `.env`, replace the application password and session secret with unique values, and run `docker compose up --build`. Open http://localhost:5173. The API is accessible only from the local machine at http://localhost:8000; documentation is at /docs. Stop with `docker compose down`. PostgreSQL data persists in the Compose volume.
 
-Sign-in and API authentication are temporarily disabled for local development. Run the application only on your own machine; anyone with access to the local endpoints can access its data. Keep `.env` private. Trading capital is stored as a versioned setting. Portfolio integration, market data, calendar, decision audit history, backtesting and paper trading are not yet implemented. Do not use this foundation for trading decisions.
+Sign-in and API authentication are temporarily disabled for local development. Run the application only on your own machine; anyone with access to the local endpoints can access its data. Keep `.env` private. Trading capital is stored as a versioned setting. Read-only portfolio snapshots, price snapshots and historical data retrieval are available; calendar reconciliation, decision audit history, backtesting and paper trading are not yet implemented. Do not use this foundation for trading decisions.
 
 ## Development and validation
 
@@ -62,9 +62,11 @@ The index and instrument tables request Kite last-traded-price snapshots for dis
 
 ## Historical daily data
 
-The **Historical data** page retrieves completed daily OHLCV candles for the current NIFTY 50 using Kite. Choose a period ending before the current IST date; the maximum request span is ten years. Each retrieval has its own run, source, requested dates, instrument mapping and immutable candle records. Invalid responses fail the run rather than saving a partial series. Individual failures and unavailable data are visible in coverage.
+The **Historical data** page retrieves completed daily OHLCV candles for the selected current index using Kite. Import its constituent snapshot on the Market indices page first. Choose a period ending before the current IST date; the maximum request span is ten years. Bulk retrieval reuses a completed Kite run only when ISIN, symbol, series and token match and its requested period covers the chosen period. Reuse does not verify that every exchange session is present. Use a stock's **Retrieve** button to request fresh data. Each new retrieval has its own run, source, requested dates, instrument mapping and immutable candle records. Invalid responses fail the run rather than saving a partial series. Individual failures and unavailable data are visible in coverage. EQ listings are supported; BE and other series remain excluded pending review.
 
 The adjustment basis is recorded as `provider_adjusted_unverified`: the platform has not independently reconciled corporate actions or established the point-in-time series needed for backtesting. Missing weekdays are **candidates**, not confirmed gaps: exchange holidays, listings, suspensions and special weekend sessions require a reliable historical calendar. Current index constituents are not historical membership. All retrieved data remains marked not ready for analysis or backtesting. Intraday ingestion and historical calendar reconciliation are not yet implemented.
+
+The internal [indicator foundation](docs/indicators.md) includes deterministic calculations and tests, but is not connected to this historical data or to recommendations.
 
 ## Security and corporate-action reference files
 

@@ -100,3 +100,21 @@ def candidate_weekday_gaps(start: date, end: date, observed: set[date]) -> list[
             gaps.append(current)
         current += timedelta(days=1)
     return gaps
+
+
+def review_price_discontinuities(candles: list[dict], threshold: Decimal = Decimal("0.20")) -> dict:
+    """Flag large open-to-previous-close changes and zero volume, without inferring causes.
+
+    Adjacent observations need not represent consecutive exchange sessions.
+    """
+    changes, zero_volume = [], []
+    previous = None
+    for candle in candles:
+        if candle["volume"] == 0:
+            zero_volume.append(candle["candle_date"])
+        if previous is not None and previous["close"] > 0:
+            change = candle["open"] / previous["close"] - 1
+            if abs(change) >= threshold:
+                changes.append({"date": candle["candle_date"], "previous_date": previous["candle_date"], "change": float(change)})
+        previous = candle
+    return {"large_open_changes": changes, "zero_volume_dates": zero_volume}
