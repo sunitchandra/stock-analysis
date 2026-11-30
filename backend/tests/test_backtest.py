@@ -1,6 +1,6 @@
 import pandas as pd
 import pytest
-from app.backtest import SimulationConfig, simulate, summarize_trades, chronological_segments
+from app.backtest import SimulationConfig, simulate, summarize_trades, chronological_segments, evaluate_breakout
 
 
 def frame():
@@ -41,3 +41,15 @@ def test_chronological_splits_do_not_execute_prior_segment_signal():
     assert all(part['summary']['closed_trades'] == 0 for part in parts.values())
     with pytest.raises(ValueError):
         chronological_segments(candles, signals, train_end=candles.index[1], validation_end=candles.index[0], as_of=candles.index[-1], config=config)
+
+
+def test_breakout_evaluation_has_separate_segments_and_explicit_limitations():
+    index = pd.date_range('2024-01-01', periods=120, tz='UTC')
+    close = [100 + i * .1 for i in range(120)]
+    candles = pd.DataFrame({'open':close, 'high':[x+.1 for x in close], 'low':[x-.1 for x in close], 'close':close, 'volume':[1000]*119+[2000], 'is_complete':True}, index=index)
+    config = SimulationConfig(.05, .10, .001, .001, 5)
+    report = evaluate_breakout(candles, train_end=index[59], validation_end=index[89], as_of=index[-1], config=config)
+    assert report['research_only'] is True and report['strategy_version'] == 'swing-breakout-preview-1'
+    assert set(report['segments']) == {'train', 'validation', 'test'}
+    assert report['segments']['test']['summary']['closed_trades'] == 0
+    assert any('fee' in limitation for limitation in report['limitations'])

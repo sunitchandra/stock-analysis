@@ -111,3 +111,28 @@ def chronological_segments(candles: pd.DataFrame, signals: pd.Series, *, train_e
         trades = simulate(subset, signals.loc[mask], as_of=as_of, config=config)
         result[label] = {'trades': trades, 'summary': summarize_trades(trades)}
     return result
+
+
+def evaluate_breakout(candles: pd.DataFrame, *, train_end: pd.Timestamp, validation_end: pd.Timestamp, as_of: pd.Timestamp, config: SimulationConfig) -> dict:
+    """Evaluate the fixed technical preview in chronological, isolated segments.
+
+    This helper does not validate provenance, input adjustments, costs, benchmark
+    alignment, point-in-time membership or strategy selection. It is not wired to
+    real stored history. Thresholds are the unoptimized preview defaults.
+    """
+    from app.research_preview import breakout_signals
+    signals = breakout_signals(candles, as_of=as_of)
+    segments = chronological_segments(candles, signals, train_end=train_end, validation_end=validation_end, as_of=as_of, config=config)
+    return {
+        'strategy_version': 'swing-breakout-preview-1',
+        'research_only': True,
+        'signals': int(signals.sum()),
+        'segments': segments,
+        'limitations': [
+            'Per-share simulation; not portfolio returns or a profitability claim',
+            'Source, historical membership, sessions and corporate actions require independent verification',
+            'Caller-supplied costs and slippage are assumptions, not verified Indian fee schedules',
+            'No benchmark, liquidity, market-regime or portfolio risk filters are applied',
+            'Open positions do not carry between segments; test results must not be used for tuning',
+        ],
+    }
