@@ -7,6 +7,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field
 from sqlalchemy import JSON, BigInteger, Column, Date, DateTime, ForeignKey, Integer, MetaData, Numeric, String, Table, UniqueConstraint, create_engine, func, select, text
 from starlette.middleware.sessions import SessionMiddleware
@@ -55,6 +56,7 @@ reference_imports = Table("reference_imports", metadata, Column("id", Integer, p
 security_reference = Table("security_reference", metadata, Column("id", Integer, primary_key=True), Column("import_id", Integer, ForeignKey("reference_imports.id"), nullable=False, index=True), Column("symbol", String(80), nullable=False), Column("isin", String(12), nullable=False), Column("series", String(20), nullable=False), Column("name", String(255), nullable=False))
 symbol_changes = Table("symbol_changes", metadata, Column("id", Integer, primary_key=True), Column("import_id", Integer, ForeignKey("reference_imports.id"), nullable=False, index=True), Column("old_symbol", String(80), nullable=False), Column("new_symbol", String(80), nullable=False), Column("name", String(255), nullable=False), Column("effective_date", Date, nullable=False))
 corporate_actions = Table("corporate_actions", metadata, Column("id", Integer, primary_key=True), Column("import_id", Integer, ForeignKey("reference_imports.id"), nullable=False, index=True), Column("symbol", String(80), nullable=False), Column("name", String(255), nullable=False), Column("series", String(20), nullable=False), Column("purpose", String(1000), nullable=False), Column("ex_date", Date, nullable=False), Column("record_date", Date, nullable=True))
+research_runs = Table('research_runs', metadata, Column('id', Integer, primary_key=True), Column('created_at', DateTime(timezone=True), nullable=False, server_default=func.now()), Column('index_code', String(40), nullable=False, index=True), Column('snapshot_id', Integer, ForeignKey('universe_snapshots.id'), nullable=False), Column('strategy_version', String(80), nullable=False), Column('stock_count', Integer, nullable=False), Column('result', JSON, nullable=False))
 app = FastAPI(title="Indian Stock Analysis", version="0.1.0")
 app.add_middleware(SessionMiddleware, secret_key=secret, same_site="strict", https_only=False)
 
@@ -88,6 +90,10 @@ class CalendarImport(BaseModel):
 class ReferenceImport(BaseModel):
     csv_text: str = Field(min_length=1, max_length=2_000_000)
     source_reference: str | None = Field(default=None, max_length=500)
+
+
+class ResearchRunRequest(BaseModel):
+    index_code: str = Field(default='nifty50', max_length=40)
 
 
 def authenticated(request: Request) -> None:
@@ -447,7 +453,55 @@ def index_research_preview(index_code: str = 'nifty50', symbol: str = Query(defa
                 item.update({'status': 'REVIEW REQUIRED', 'run_id': run['id'], 'reason': 'Latest retrieval failed or its security mapping differs from the selected index.'})
             item['validation_blockers'] = research_preview.validation_blockers(item['status'])
             result.append(item)
-    return {'index_code': index_code, 'snapshot_available': snapshot_id is not None, 'research_only': True, 'strategy_version': 'swing-breakout-preview-1', 'items': result}
+    return {'index_code': index_code, 'snapshot_available': snapshot_id is not None, 'snapshot_id': snapshot_id, 'generated_at': datetime.now(timezone.utc), 'research_only': True, 'strategy_version': 'swing-breakout-preview-1', 'items': result}
+
+
+@app.post('/api/v1/research/runs', dependencies=[Depends(check_origin), Depends(authenticated)])
+def save_research_run(payload: ResearchRunRequest) -> dict:
+    """Recompute and append a research-only snapshot, including rejected results."""
+    result = index_research_preview(payload.index_code, symbol='')
+    if not result['snapshot_available'] or not result['items']:
+        raise HTTPException(409, 'No index constituents are available to save')
+    with engine.begin() as connection:
+        run_id = connection.execute(research_runs.insert().values(index_code=payload.index_code, snapshot_id=result['snapshot_id'], strategy_version=result['strategy_version'], stock_count=len(result['items']), result=jsonable_encoder(result))).inserted_primary_key[0]
+    return {'id': run_id, 'stock_count': len(result['items']), 'research_only': True}
+
+
+@app.get('/api/v1/research/runs', dependencies=[Depends(authenticated)])
+def list_research_runs(index_code: str = 'nifty50', limit: int = Query(default=25, ge=1, le=100)) -> dict:
+    if index_code not in nifty.INDICES:
+        raise HTTPException(422, 'Unknown index')
+    with engine.connect() as connection:
+        rows = connection.execute(select(research_runs.c.id, research_runs.c.created_at, research_runs.c.index_code, research_runs.c.snapshot_id, research_runs.c.strategy_version, research_runs.c.stock_count).where(research_runs.c.index_code == index_code).order_by(research_runs.c.id.desc()).limit(limit)).mappings().all()
+    return {'items': [dict(row) for row in rows]}
+
+
+@app.get('/api/v1/research/runs/{run_id}', dependencies=[Depends(authenticated)])
+def get_research_run(run_id: int) -> dict:
+    with engine.connect() as connection:
+        row = connection.execute(select(research_runs).where(research_runs.c.id == run_id)).mappings().first()
+    if not row:
+        raise HTTPException(404, 'Research run not found')
+    return dict(row)
+
+
+@app.get('/api/v1/research/stock-history', dependencies=[Depends(authenticated)])
+def stock_research_history(index_code: str = 'nifty50', symbol: str = Query(min_length=1, max_length=80), offset: int = Query(default=0, ge=0), limit: int = Query(default=25, ge=1, le=100)) -> dict:
+    """Return saved stock observations by ISIN across all saved index reviews."""
+    if index_code not in nifty.INDICES:
+        raise HTTPException(422, 'Unknown index')
+    with engine.connect() as connection:
+        snapshot = connection.scalar(select(func.max(universe_snapshots.c.id)).where(universe_snapshots.c.index_code == index_code))
+        isin = connection.scalar(select(universe_members.c.isin).where(universe_members.c.snapshot_id == snapshot, universe_members.c.symbol == symbol))
+        if not isin:
+            raise HTTPException(404, 'Stock is not in the selected current index snapshot')
+        runs = connection.execute(select(research_runs.c.id, research_runs.c.created_at, research_runs.c.index_code, research_runs.c.snapshot_id, research_runs.c.strategy_version, research_runs.c.result).order_by(research_runs.c.id.desc())).mappings()
+        matched = []
+        for run in runs:
+            item = next((item for item in run['result'].get('items', []) if item.get('isin') == isin), None)
+            if item is not None:
+                matched.append({'id':run['id'], 'created_at':run['created_at'], 'index_code':run['index_code'], 'snapshot_id':run['snapshot_id'], 'strategy_version':run['strategy_version'], 'item':item})
+    return {'isin':isin, 'items':matched[offset:offset+limit], 'total':len(matched), 'offset':offset, 'research_only':True}
 
 
 @app.get('/api/v1/research/benchmark', dependencies=[Depends(authenticated)])

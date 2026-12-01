@@ -45,6 +45,21 @@ def test_index_preview_is_unverified_and_never_produces_buy(tmp_path, monkeypatc
     data = client.get('/api/v1/research/index-preview?index_code=nifty50').json()
     assert data['research_only'] and data['items'][0]['status'] == 'TECHNICAL CHECKS MET'
     assert data['items'][0]['score'] == 4 and data['items'][0]['recommendation'] == 'NO TRADE'
+    assert client.post('/api/v1/research/runs', json={'index_code':'nifty50'}).status_code == 403
+    saved = client.post('/api/v1/research/runs', headers={'origin':'http://localhost:5173'}, json={'index_code':'nifty50'})
+    assert saved.status_code == 200 and saved.json()['stock_count'] == 1
+    saved_id = saved.json()['id']
+    saved_result = client.get(f'/api/v1/research/runs/{saved_id}').json()
+    assert saved_result['snapshot_id'] == uid and saved_result['result']['items'][0]['run_id'] == run
+    assert saved_result['result']['items'][0]['recommendation'] == 'NO TRADE'
+    assert client.get('/api/v1/research/runs?index_code=nifty50').json()['items'][0]['id'] == saved_id
+    stock_history = client.get('/api/v1/research/stock-history', params={'index_code':'nifty50', 'symbol':'ABC'}).json()
+    assert stock_history['total'] == 1 and stock_history['items'][0]['item']['recommendation'] == 'NO TRADE'
+    assert stock_history['items'][0]['id'] == saved_id and stock_history['isin'] == 'INE000000001'
+    page = client.get('/api/v1/research/stock-history', params={'index_code':'nifty50', 'symbol':'ABC', 'offset':1, 'limit':1}).json()
+    assert page['total'] == 1 and page['items'] == []
+    assert client.get('/api/v1/research/stock-history', params={'index_code':'nifty50', 'symbol':'UNKNOWN'}).status_code == 404
+    assert client.get('/api/v1/research/runs/99999').status_code == 404
     single = client.get('/api/v1/research/index-preview', params={'index_code': 'nifty50', 'symbol': 'ABC'}).json()
     assert len(single['items']) == 1 and single['items'][0]['name'] == 'Example'
     assert single['items'][0]['industry'] == 'Industry'
@@ -80,5 +95,6 @@ def test_index_preview_is_unverified_and_never_produces_buy(tmp_path, monkeypatc
     compared = client.get('/api/v1/research/index-preview', params={'index_code':'nifty50', 'symbol':'ABC'}).json()['items'][0]
     assert compared['benchmark_status'] == 'insufficient_aligned_data' and compared['relative_return'] is None
     assert compared['benchmark_evidence']['missing_benchmark_bars'] == 1
+    assert client.get(f'/api/v1/research/runs/{saved_id}').json()['result']['items'][0]['benchmark_status'] == 'unavailable'
     assert client.get('/api/v1/research/index-preview?index_code=other').status_code == 422
     engine.dispose()
