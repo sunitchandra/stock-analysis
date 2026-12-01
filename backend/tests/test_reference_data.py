@@ -76,6 +76,21 @@ def test_non_eq_series_requires_review(tmp_path, monkeypatch):
     engine.dispose()
 
 
+def test_manual_import_preserves_provided_source_and_does_not_invent_one(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{(tmp_path / 'source.db').as_posix()}")
+    main.metadata.create_all(engine)
+    monkeypatch.setattr(main, 'engine', engine)
+    client = TestClient(main.app)
+    headers = {'origin':'http://localhost:5173'}
+    csv_text = 'SYMBOL,COMPANY NAME,SERIES,PURPOSE,EX-DATE\nABC,Example,EQ,Dividend,01-Jun-2024\n'
+    response = client.post('/api/v1/reference/corporate_actions/import', headers=headers, json={'csv_text':csv_text, 'source_reference':'Example vendor dataset v1'})
+    assert response.status_code == 200 and response.json()['source_verified'] is False
+    assert client.get('/api/v1/reference/status').json()['corporate_actions']['source_url'] == 'Example vendor dataset v1'
+    assert client.post('/api/v1/reference/corporate_actions/import', headers=headers, json={'csv_text':csv_text}).status_code == 200
+    assert client.get('/api/v1/reference/status').json()['corporate_actions']['source_url'] == 'User-supplied file; source not specified'
+    engine.dispose()
+
+
 def test_be_series_kite_suffix_is_provisional_and_flagged(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{(tmp_path / 'be.db').as_posix()}")
     main.metadata.create_all(engine)

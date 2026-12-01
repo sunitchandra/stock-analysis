@@ -70,17 +70,37 @@ def test_ingest_audit_and_coverage(tmp_path, monkeypatch):
     assert result['adjustment_basis'] == 'provider_adjusted_unverified'
     review = client.get(f"/api/v1/history/daily/{result['id']}/review").json()
     assert review['identity_comparison'] == 'reference_unavailable' and review['analysis_ready'] is False
+    assert review['calendar_review'] is None
     assert review['reference_imports']['corporate_actions'] is None
     assert review['stored_candle_count'] == review['recorded_candle_count'] == 1
     securities = 'SYMBOL,NAME OF COMPANY,SERIES,ISIN NUMBER\nABC,Example,EQ,INE000000001\n'
-    actions = 'SYMBOL,COMPANY NAME,SERIES,PURPOSE,EX-DATE,RECORD DATE\nABC,Example,EQ,Bonus 1:1,02-Jan-2024,-\nABC,Example,EQ,Dividend,05-Jan-2024,-\n'
+    actions = 'SYMBOL,COMPANY NAME,SERIES,PURPOSE,EX-DATE,RECORD DATE\nABC,Example,EQ,Bonus 1:1,02-Jan-2024,-\nABC,Example,EQ,Dividend,05-Jan-2024,-\nOLD,Example,BE,Dividend,01-Jan-2024,-\nOLD,Example,EQ,Dividend,03-Jan-2024,-\n'
     changes = 'NAME OF THE COMPANY,OLD SYMBOL,NEW SYMBOL,EFFECTIVE DATE\nExample,OLD,ABC,02-Jan-2024\n'
     for kind, content in [('securities', securities), ('corporate_actions', actions), ('symbol_changes', changes)]:
         assert client.post(f'/api/v1/reference/{kind}/import', headers=headers, json={'csv_text': content}).status_code == 200
+    assert client.post('/api/v1/reference/corporate_actions/import', headers=headers, json={'csv_text': actions}).status_code == 200
     review = client.get(f"/api/v1/history/daily/{result['id']}/review").json()
     assert review['identity_comparison'] == 'matched' and review['analysis_ready'] is False
     assert review['corporate_action_count'] == 1 and review['corporate_actions'][0]['possible_category'] == 'possible_bonus'
+    assert len(review['corporate_actions'][0]['sources']) == 2
+    assert review['corporate_action_scope']['earliest_event'] == '2024-01-01'
+    assert review['corporate_action_scope']['latest_event'] == '2024-01-05'
+    assert review['corporate_action_scope']['coverage'] == 'unknown'
+    assert review['prior_symbol_review']['candidate_count'] == 1
+    assert review['prior_symbol_review']['candidates'][0]['symbol'] == 'OLD'
+    assert review['prior_symbol_review']['candidates'][0]['series'] == 'BE'
+    assert review['prior_symbol_review']['identity_verified'] is False
     assert review['symbol_change_count'] == 1 and review['symbol_changes'][0]['old_symbol'] == 'OLD'
+    calendar_csv = 'DATE,SESSION_TYPE\n2024-01-01,CLOSED\n2024-01-02,TRADING\n2024-01-03,SPECIAL\n'
+    assert client.post('/api/v1/calendar/nse/import', headers=headers, json={'source_reference':'Test source', 'csv_text':calendar_csv}).status_code == 200
+    calendar = client.get(f"/api/v1/history/daily/{result['id']}/review").json()['calendar_review']
+    assert calendar['missing_session_candidates'] == ['2024-01-03'] and calendar['source_verified'] is False
+    assessment = client.get('/api/v1/research/data-assessment', params={'index_code':'nifty50'}).json()
+    assert assessment['analysis_ready'] is False
+    assert assessment['items'][0]['missing_candidates'] == 1
+    assert assessment['items'][0]['assessment'] == 'REVIEW REQUIRED'
+    assert assessment['items'][0]['backtest_readiness'] == 'blocked_unverified_history'
+    assert assessment['items'][0]['reported_actions'] == 1
     assert client.get('/api/v1/history/daily/99999/review').status_code == 404
     monkeypatch.setattr(historical, 'fetch_daily', lambda *args: (_ for _ in ()).throw(HTTPException(502, 'unavailable')))
     assert client.post('/api/v1/history/daily/ingest', headers=headers, json=payload).status_code == 502

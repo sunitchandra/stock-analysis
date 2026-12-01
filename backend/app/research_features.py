@@ -40,10 +40,12 @@ def benchmark_observation(stock: pd.DataFrame, benchmark: pd.DataFrame | None, *
         validate_candles(stock, as_of=as_of)
         return {'status': 'unavailable', 'relative_return': None, 'lookback': lookback}
     result = relative_returns(stock, benchmark, as_of=as_of, lookback=lookback)
+    stock_window = stock.index[-(lookback + 1):]
+    missing = stock_window.difference(benchmark.index)
     value = result['relative_return'].iloc[-1]
     if pd.isna(value):
-        return {'status': 'insufficient_aligned_data', 'relative_return': None, 'lookback': lookback}
-    return {'status': 'calculated_unverified', 'relative_return': float(value), 'lookback': lookback}
+        return {'status': 'insufficient_aligned_data', 'relative_return': None, 'lookback': lookback, 'stock_bars_in_window': len(stock_window), 'missing_benchmark_bars': len(missing)}
+    return {'status': 'calculated_unverified', 'relative_return': float(value), 'stock_return': float(result['stock_return'].iloc[-1]), 'benchmark_return': float(result['benchmark_return'].iloc[-1]), 'lookback': lookback, 'stock_bars_in_window': len(stock_window), 'missing_benchmark_bars': len(missing), 'first_bar_end': stock_window[0], 'last_bar_end': stock_window[-1]}
 
 
 def confirmed_structure(candles: pd.DataFrame, *, as_of: pd.Timestamp, left_bars: int = 2, right_bars: int = 2) -> pd.DataFrame:

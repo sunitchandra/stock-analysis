@@ -10,7 +10,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import JSON, BigInteger, Column, Date, DateTime, ForeignKey, Integer, MetaData, Numeric, String, Table, UniqueConstraint, create_engine, func, select, text
 from starlette.middleware.sessions import SessionMiddleware
-from app import action_review, kite, nifty, historical, reference_data, portfolio_summary, research_readiness
+from app import action_review, kite, nifty, historical, reference_data, portfolio_summary, research_readiness, exchange_calendar, listing_evidence
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env", override=False)
 
@@ -49,6 +49,8 @@ history_runs = Table("history_runs", metadata, Column("id", Integer, primary_key
 historical_prices = Table("historical_prices", metadata, Column("id", Integer, primary_key=True), Column("run_id", Integer, ForeignKey("history_runs.id"), nullable=False, index=True), Column("candle_date", Date, nullable=False), Column("source_timestamp", DateTime(timezone=True), nullable=False), Column("open", Numeric(24, 8), nullable=False), Column("high", Numeric(24, 8), nullable=False), Column("low", Numeric(24, 8), nullable=False), Column("close", Numeric(24, 8), nullable=False), Column("volume", BigInteger, nullable=False), UniqueConstraint("run_id", "candle_date"))
 benchmark_runs = Table('benchmark_runs', metadata, Column('id', Integer, primary_key=True), Column('symbol', String(80), nullable=False), Column('instrument_token', BigInteger, nullable=False), Column('requested_from', Date, nullable=False), Column('requested_to', Date, nullable=False), Column('source', String(32), nullable=False), Column('status', String(24), nullable=False), Column('created_at', DateTime(timezone=True), nullable=False, server_default=func.now()), Column('completed_at', DateTime(timezone=True)), Column('candle_count', Integer, nullable=False, server_default='0'), Column('error', String(500)))
 benchmark_prices = Table('benchmark_prices', metadata, Column('id', Integer, primary_key=True), Column('run_id', Integer, ForeignKey('benchmark_runs.id'), nullable=False, index=True), Column('candle_date', Date, nullable=False), Column('source_timestamp', DateTime(timezone=True), nullable=False), Column('open', Numeric(24,8), nullable=False), Column('high', Numeric(24,8), nullable=False), Column('low', Numeric(24,8), nullable=False), Column('close', Numeric(24,8), nullable=False), Column('volume', BigInteger, nullable=False), UniqueConstraint('run_id','candle_date'))
+calendar_imports = Table('calendar_imports', metadata, Column('id', Integer, primary_key=True), Column('exchange', String(8), nullable=False), Column('source_reference', String(500), nullable=False), Column('sha256', String(64), nullable=False), Column('start_date', Date, nullable=False), Column('end_date', Date, nullable=False), Column('imported_at', DateTime(timezone=True), nullable=False, server_default=func.now()))
+calendar_days = Table('calendar_days', metadata, Column('id', Integer, primary_key=True), Column('import_id', Integer, ForeignKey('calendar_imports.id'), nullable=False, index=True), Column('session_date', Date, nullable=False), Column('session_type', String(16), nullable=False), UniqueConstraint('import_id','session_date'))
 reference_imports = Table("reference_imports", metadata, Column("id", Integer, primary_key=True), Column("kind", String(32), nullable=False), Column("source_url", String(500), nullable=False), Column("sha256", String(64), nullable=False), Column("imported_at", DateTime(timezone=True), nullable=False, server_default=func.now()), Column("row_count", Integer, nullable=False))
 security_reference = Table("security_reference", metadata, Column("id", Integer, primary_key=True), Column("import_id", Integer, ForeignKey("reference_imports.id"), nullable=False, index=True), Column("symbol", String(80), nullable=False), Column("isin", String(12), nullable=False), Column("series", String(20), nullable=False), Column("name", String(255), nullable=False))
 symbol_changes = Table("symbol_changes", metadata, Column("id", Integer, primary_key=True), Column("import_id", Integer, ForeignKey("reference_imports.id"), nullable=False, index=True), Column("old_symbol", String(80), nullable=False), Column("new_symbol", String(80), nullable=False), Column("name", String(255), nullable=False), Column("effective_date", Date, nullable=False))
@@ -78,8 +80,14 @@ class BenchmarkRequest(BaseModel):
     end_date: date
 
 
+class CalendarImport(BaseModel):
+    source_reference: str = Field(min_length=1, max_length=500)
+    csv_text: str = Field(min_length=1, max_length=2_000_000)
+
+
 class ReferenceImport(BaseModel):
     csv_text: str = Field(min_length=1, max_length=2_000_000)
+    source_reference: str | None = Field(default=None, max_length=500)
 
 
 def authenticated(request: Request) -> None:
@@ -430,6 +438,7 @@ def index_research_preview(index_code: str = 'nifty50', symbol: str = Query(defa
                         try:
                             comparison = research_features.benchmark_observation(frame, benchmark_frame, as_of=pd.Timestamp(datetime.now(timezone.utc)))
                             item.update({'benchmark_status': comparison['status'], 'relative_return': comparison['relative_return'], 'benchmark_lookback': comparison['lookback'], 'benchmark_run_id': benchmark_run['id'] if benchmark_frame is not None else None})
+                            item['benchmark_evidence'] = {'stock_return': comparison.get('stock_return'), 'benchmark_return': comparison.get('benchmark_return'), 'stock_bars_in_window': comparison.get('stock_bars_in_window'), 'missing_benchmark_bars': comparison.get('missing_benchmark_bars'), 'period_from': (comparison['first_bar_end'] - pd.Timedelta(days=1)).date() if comparison.get('first_bar_end') is not None else None, 'period_to': (comparison['last_bar_end'] - pd.Timedelta(days=1)).date() if comparison.get('last_bar_end') is not None else None, 'calendar_days_since_stock_close': (today - rows[-1]['candle_date']).days}
                         except (ValueError, ArithmeticError, TypeError, OverflowError):
                             item.update({'benchmark_status': 'invalid_data', 'relative_return': None})
                     except (ValueError, ArithmeticError, TypeError, OverflowError):
@@ -446,6 +455,41 @@ def benchmark_status() -> dict:
     with engine.connect() as connection:
         row = connection.execute(select(benchmark_runs).order_by(benchmark_runs.c.id.desc()).limit(1)).mappings().first()
     return {'latest_run': dict(row) if row else None}
+
+
+@app.get('/api/v1/calendar/nse', dependencies=[Depends(authenticated)])
+def get_calendar() -> dict:
+    with engine.connect() as connection:
+        row = connection.execute(select(calendar_imports).where(calendar_imports.c.exchange == 'NSE').order_by(calendar_imports.c.id.desc()).limit(1)).mappings().first()
+    return {'latest_import': dict(row) if row else None, 'source_verified': False}
+
+
+@app.post('/api/v1/calendar/nse/import', dependencies=[Depends(check_origin), Depends(authenticated)])
+def import_calendar(payload: CalendarImport) -> dict:
+    source = payload.source_reference.strip()
+    if not source:
+        raise HTTPException(422, 'A source reference is required')
+    return _save_calendar(payload.csv_text, source)
+
+
+def _save_calendar(content: str, source: str) -> dict:
+    rows, digest = exchange_calendar.parse_calendar(content)
+    with engine.begin() as connection:
+        import_id = connection.execute(calendar_imports.insert().values(exchange='NSE', source_reference=source, sha256=digest, start_date=rows[0]['session_date'], end_date=rows[-1]['session_date'])).inserted_primary_key[0]
+        for start in range(0, len(rows), 500):
+            connection.execute(calendar_days.insert(), [{**row, 'import_id':import_id} for row in rows[start:start+500]])
+    return {'import_id': import_id, 'count':len(rows), 'start_date':rows[0]['session_date'], 'end_date':rows[-1]['session_date'], 'source_verified':False}
+
+
+@app.post('/api/v1/calendar/nse/generate-provisional', dependencies=[Depends(check_origin), Depends(authenticated)])
+def generate_provisional_calendar(payload: BenchmarkRequest) -> dict:
+    if payload.end_date >= datetime.now(historical.IST).date():
+        raise HTTPException(422, 'Choose a historical period ending before today in IST')
+    try:
+        content, source = exchange_calendar.provisional_nse_csv(payload.start_date, payload.end_date)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return _save_calendar(content, source)
 
 
 @app.post('/api/v1/research/benchmark/refresh', dependencies=[Depends(check_origin), Depends(authenticated)])
@@ -529,34 +573,91 @@ def review_history(run_id: int) -> dict:
         if not run:
             raise HTTPException(404, "Historical retrieval not found")
         member = connection.execute(select(universe_members).where(universe_members.c.id == run["universe_member_id"])).mappings().one()
+        exchange = connection.scalar(select(instruments.c.exchange).where(instruments.c.id == member['instrument_id'])) if member['instrument_id'] else None
         candles = connection.execute(select(historical_prices.c.candle_date, historical_prices.c.open, historical_prices.c.close, historical_prices.c.volume).where(historical_prices.c.run_id == run_id).order_by(historical_prices.c.candle_date)).mappings().all()
+        calendar = connection.execute(select(calendar_imports).where(calendar_imports.c.exchange == 'NSE').order_by(calendar_imports.c.id.desc()).limit(1)).mappings().first()
+        session_rows = connection.execute(select(calendar_days.c.session_date, calendar_days.c.session_type).where(calendar_days.c.import_id == calendar['id'], calendar_days.c.session_date >= run['requested_from'], calendar_days.c.session_date <= run['requested_to'])).mappings().all() if calendar else []
         imports = {}
         for kind in ("securities", "symbol_changes", "corporate_actions"):
             imports[kind] = connection.execute(select(reference_imports.c.id, reference_imports.c.imported_at, reference_imports.c.sha256).where(reference_imports.c.kind == kind).order_by(reference_imports.c.id.desc()).limit(1)).mappings().first()
         securities = connection.execute(select(security_reference.c.symbol, security_reference.c.series).where(security_reference.c.import_id == imports["securities"]["id"], security_reference.c.isin == run["isin"])).mappings().all() if imports["securities"] else []
         changes = connection.execute(select(symbol_changes.c.old_symbol, symbol_changes.c.new_symbol, symbol_changes.c.effective_date).where(symbol_changes.c.import_id == imports["symbol_changes"]["id"], (symbol_changes.c.old_symbol == run["symbol"]) | (symbol_changes.c.new_symbol == run["symbol"])).order_by(symbol_changes.c.effective_date.desc())).mappings().all() if imports["symbol_changes"] else []
-        actions = connection.execute(select(corporate_actions.c.ex_date, corporate_actions.c.purpose).where(corporate_actions.c.import_id == imports["corporate_actions"]["id"], corporate_actions.c.symbol == run["symbol"], corporate_actions.c.series == member["series"], corporate_actions.c.ex_date >= run["requested_from"], corporate_actions.c.ex_date <= run["requested_to"]).order_by(corporate_actions.c.ex_date.desc())).mappings().all() if imports["corporate_actions"] else []
+        history_changes = connection.execute(select(symbol_changes.c.old_symbol, symbol_changes.c.new_symbol, symbol_changes.c.effective_date).where(symbol_changes.c.import_id == imports['symbol_changes']['id'], symbol_changes.c.effective_date > run['requested_from'], symbol_changes.c.effective_date <= run['requested_to'])).mappings().all() if imports['symbol_changes'] else []
+        prior = action_review.prior_symbol_windows(run['symbol'], history_changes, run['requested_from'], run['requested_to'])
+        action_scope = connection.execute(select(func.count(corporate_actions.c.id), func.min(corporate_actions.c.ex_date), func.max(corporate_actions.c.ex_date))).one()
+        actions = connection.execute(select(corporate_actions.c.symbol, corporate_actions.c.series, corporate_actions.c.ex_date, corporate_actions.c.record_date, corporate_actions.c.purpose, corporate_actions.c.import_id, reference_imports.c.sha256, reference_imports.c.imported_at, reference_imports.c.source_url).select_from(corporate_actions.join(reference_imports, corporate_actions.c.import_id == reference_imports.c.id)).where(corporate_actions.c.symbol == run["symbol"], corporate_actions.c.series == member["series"], corporate_actions.c.ex_date >= run["requested_from"], corporate_actions.c.ex_date <= run["requested_to"])).mappings().all() if imports["corporate_actions"] else []
+        previous_actions = connection.execute(select(corporate_actions.c.symbol, corporate_actions.c.series, corporate_actions.c.ex_date, corporate_actions.c.record_date, corporate_actions.c.purpose, corporate_actions.c.import_id, reference_imports.c.sha256, reference_imports.c.imported_at, reference_imports.c.source_url).select_from(corporate_actions.join(reference_imports, corporate_actions.c.import_id == reference_imports.c.id)).where(corporate_actions.c.symbol.in_([w['symbol'] for w in prior['windows']]), corporate_actions.c.ex_date >= run['requested_from'], corporate_actions.c.ex_date <= run['requested_to'])).mappings().all() if prior['windows'] and imports['corporate_actions'] else []
+    action_candidates = action_review.merge_candidates(actions, candles)
+    prior_candidates = action_review.merge_candidates([row for row in previous_actions if any(row['symbol'] == w['symbol'] and w['from'] <= row['ex_date'] < w['before'] for w in prior['windows'])], candles)
     discontinuities = historical.review_price_discontinuities(candles)
     comparison = "reference_unavailable" if not imports["securities"] else "no_match" if not securities else "ambiguous" if len(securities) > 1 else "matched" if securities[0]["symbol"] == run["symbol"] and securities[0]["series"] == member["series"] else "different"
+    calendar_review = None
+    if calendar and run['status'] in {'complete', 'no_data'}:
+        observed = {row['candle_date'] for row in candles}
+        calendar_review = exchange_calendar.compare_sessions(session_rows, observed, run['requested_from'], run['requested_to'])
+        listing = listing_evidence.classify_missing(exchange or '', run['isin'], calendar_review['missing_session_candidates'], observed)
+        calendar_review.update(listing, import_id=calendar['id'], source_reference=calendar['source_reference'], imported_at=calendar['imported_at'])
     return {
         "run_id": run_id, "symbol": run["symbol"], "isin": run["isin"], "series": member["series"],
         "status": run["status"], "source": run["source"], "adjustment_basis": run["adjustment_basis"],
         "analysis_ready": False, "reference_imports": {kind: dict(row) if row else None for kind, row in imports.items()},
         "identity_comparison": comparison, "reference_securities": [dict(row) for row in securities],
         "symbol_change_count": len(changes), "symbol_changes": [dict(row) for row in changes[:20]],
-        "corporate_action_count": len(actions), "corporate_actions": [{**dict(row), "possible_category": action_review.possible_category(row["purpose"])} for row in actions[:20]],
+        "corporate_action_count": len(action_candidates), "corporate_actions": action_candidates[:20],
+        "prior_symbol_review": {"windows": prior['windows'], "warning": prior['warning'], "change_import": dict(imports['symbol_changes']) if imports['symbol_changes'] else None, "candidate_count": len(prior_candidates), "candidates": prior_candidates[:20], "identity_verified": False},
+        "corporate_action_scope": {"rows": action_scope[0], "earliest_event": action_scope[1], "latest_event": action_scope[2], "coverage": "unknown", "adjustment_verification": "unverified", "note": "Observed event dates across imported files are not proof of complete coverage; historic symbols and series may differ."},
         "large_open_change_threshold": 0.20, "large_open_change_count": len(discontinuities["large_open_changes"]), "large_open_changes": discontinuities["large_open_changes"][:20],
         "zero_volume_count": len(discontinuities["zero_volume_dates"]), "zero_volume_dates": discontinuities["zero_volume_dates"][:20],
         "stored_candle_count": len(candles), "recorded_candle_count": run["candle_count"],
+        "calendar_review": calendar_review,
     }
+
+
+@app.get('/api/v1/research/data-assessment', dependencies=[Depends(authenticated)])
+def research_data_assessment(index_code: str = 'nifty50') -> dict:
+    """Aggregate provisional evidence; never certify any candle period as usable."""
+    coverage = daily_coverage(index_code)
+    previews = index_research_preview(index_code, symbol='')
+    by_isin = {row['isin']: row for row in previews['items']}
+    output = []
+    for stock in coverage['coverage']:
+        run = stock['latest_run']
+        item = {'symbol':stock['symbol'], 'isin':stock['isin'], 'assessment':'REVIEW REQUIRED', 'analysis_ready':False, 'requested_from':None, 'requested_to':None, 'first_candle':None, 'last_candle':None, 'run_id':None, 'calendar_covered':None, 'calendar_total':None, 'missing_candidates':None, 'reported_actions':None, 'identity_comparison':'unavailable', 'benchmark_status':by_isin.get(stock['isin'], {}).get('benchmark_status', 'unavailable'), 'blockers':[]}
+        if not run or run['status'] != 'complete':
+            item.update({'assessment':'NO COMPLETE HISTORY', 'blockers':['No completed latest history retrieval is available']})
+        else:
+            review = review_history(run['id'])
+            item.update({'requested_from':run['requested_from'], 'requested_to':run['requested_to'], 'first_candle':run['first_candle'], 'last_candle':run['last_candle'], 'run_id':run['id'], 'identity_comparison':review['identity_comparison'], 'reported_actions':review['corporate_action_count'] if review['reference_imports']['corporate_actions'] else None, 'corporate_action_scope':review['corporate_action_scope'], 'backtest_readiness':'blocked_unverified_history'})
+            if run['identity_differs']:
+                item['blockers'].append('Latest retrieval and current listing differ')
+            if review['identity_comparison'] != 'matched':
+                item['blockers'].append('Current identity comparison requires review')
+            cal = review['calendar_review']
+            if cal:
+                item.update({'calendar_covered':cal['calendar_days_covered'], 'calendar_total':cal['calendar_days_requested'], 'missing_candidates':len(cal['missing_session_candidates']), 'pre_listing_candidates':len(cal['pre_listing_candidates']), 'listing_evidence':cal['listing_evidence']})
+                if cal['listing_conflict']:
+                    item['blockers'].append('Candles predate listing evidence; identity requires review')
+                if cal['calendar_days_covered'] < cal['calendar_days_requested']:
+                    item['blockers'].append('Calendar has uncovered or unknown dates')
+                if cal['missing_session_candidates']:
+                    item['blockers'].append('Expected sessions have no candle; listing and suspension dates need review')
+                if cal['closed_dates_with_candles']:
+                    item['blockers'].append('Candles exist on dates labelled closed')
+            else:
+                item['blockers'].append('No calendar available for comparison')
+            item['blockers'].extend(['Calendar and imported reference sources are unverified', 'Historical identity and corporate-action adjustment coverage are unverified'])
+        output.append(item)
+    return {'index_code':index_code, 'assessed_at':datetime.now(timezone.utc), 'items':output, 'analysis_ready':False, 'note':'Current index members only; counts are provisional and are not proof of usable history.'}
 
 
 @app.post("/api/v1/reference/{kind}/import", dependencies=[Depends(check_origin), Depends(authenticated)])
 def import_reference(kind: str, payload: ReferenceImport) -> dict:
     rows, digest = reference_data.parse_csv(kind, payload.csv_text)
     table = {"securities": security_reference, "symbol_changes": symbol_changes, "corporate_actions": corporate_actions}[kind]
+    source = payload.source_reference.strip() if payload.source_reference else ''
+    source = source or 'User-supplied file; source not specified'
     with engine.begin() as connection:
-        import_id = connection.execute(reference_imports.insert().values(kind=kind, source_url=reference_data.SOURCES[kind], sha256=digest, row_count=len(rows))).inserted_primary_key[0]
+        import_id = connection.execute(reference_imports.insert().values(kind=kind, source_url=source, sha256=digest, row_count=len(rows))).inserted_primary_key[0]
         for start in range(0, len(rows), 500):
             connection.execute(table.insert(), [{**row, "import_id": import_id} for row in rows[start:start + 500]])
     return {"import_id": import_id, "row_count": len(rows), "source_verified": False}

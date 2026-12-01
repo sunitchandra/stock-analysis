@@ -1,4 +1,5 @@
 from datetime import date
+from decimal import Decimal
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -12,6 +13,30 @@ def test_category_labels_are_conservative():
     assert action_review.possible_category('Interim Dividend') == 'possible_dividend'
     assert action_review.possible_category('Bonus and dividend') == 'multiple_possible_events'
     assert action_review.possible_category('Board meeting') == 'unclassified'
+
+
+def test_observed_closes_do_not_claim_adjustments():
+    rows = [{'candle_date':date(2024,1,2), 'close':Decimal('100')}, {'candle_date':date(2024,1,4), 'close':Decimal('50')}]
+    result = action_review.surrounding_closes(date(2024,1,3), rows)
+    assert result['before_date'] == date(2024,1,2) and result['after_date'] == date(2024,1,4)
+    assert result['change_percent'] == -50
+    assert action_review.surrounding_closes(date(2024,1,1), rows)['change_percent'] is None
+
+
+def test_duplicate_action_imports_preserve_provenance_without_double_counting():
+    common = {'symbol':'ABC', 'series':'EQ', 'purpose':'Bonus 1:1', 'ex_date':date(2024,1,3), 'record_date':None, 'imported_at':'2024-01-05', 'source_url':'https://example.com'}
+    rows = [{**common, 'import_id':1, 'sha256':'a'*64}, {**common, 'import_id':2, 'sha256':'b'*64}]
+    result = action_review.merge_candidates(rows, [])
+    assert len(result) == 1 and [source['import_id'] for source in result[0]['sources']] == [1, 2]
+    assert result[0]['observed_closes']['change_percent'] is None
+
+
+def test_prior_symbol_windows_are_bounded_and_ambiguous_links_are_not_followed():
+    changes = [{'old_symbol':'OLD', 'new_symbol':'MID', 'effective_date':date(2022,1,1)}, {'old_symbol':'MID', 'new_symbol':'NEW', 'effective_date':date(2024,1,1)}]
+    result = action_review.prior_symbol_windows('NEW', changes, date(2021,1,1), date(2025,1,1))
+    assert [(w['symbol'], w['from'], w['before']) for w in result['windows']] == [('MID', date(2022,1,1), date(2024,1,1)), ('OLD', date(2021,1,1), date(2022,1,1))]
+    ambiguous = action_review.prior_symbol_windows('NEW', changes + [{'old_symbol':'OTHER', 'new_symbol':'NEW', 'effective_date':date(2023,1,1)}], date(2021,1,1), date(2025,1,1))
+    assert not ambiguous['windows'] and ambiguous['warning']
 
 
 def test_review_only_matches_current_symbols_and_history_window(tmp_path, monkeypatch):

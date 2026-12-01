@@ -73,9 +73,12 @@ def test_index_preview_is_unverified_and_never_produces_buy(tmp_path, monkeypatc
     compared = client.get('/api/v1/research/index-preview', params={'index_code':'nifty50', 'symbol':'ABC'}).json()['items'][0]
     assert compared['benchmark_status'] == 'calculated_unverified' and compared['relative_return'] > 0
     assert compared['benchmark_run_id'] == benchmark and compared['recommendation'] == 'NO TRADE'
+    assert compared['benchmark_evidence']['period_to'] == '2024-02-29' and compared['benchmark_evidence']['stock_bars_in_window'] == 21
+    assert compared['benchmark_evidence']['missing_benchmark_bars'] == 0
     with engine.begin() as conn:
         conn.execute(main.benchmark_prices.delete().where(main.benchmark_prices.c.run_id == benchmark, main.benchmark_prices.c.candle_date == date(2024,2,20)))
     compared = client.get('/api/v1/research/index-preview', params={'index_code':'nifty50', 'symbol':'ABC'}).json()['items'][0]
     assert compared['benchmark_status'] == 'insufficient_aligned_data' and compared['relative_return'] is None
+    assert compared['benchmark_evidence']['missing_benchmark_bars'] == 1
     assert client.get('/api/v1/research/index-preview?index_code=other').status_code == 422
     engine.dispose()
